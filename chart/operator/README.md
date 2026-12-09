@@ -34,6 +34,8 @@ controls.
 | Parameter                | Description             | Default                                                                       |
 | ------------------------ | ----------------------- |-------------------------------------------------------------------------------|
 | `secretCache.namespaces` | Namespaces whose Secrets the operator caches and watches (for restricted-RBAC installs, see k8sgpt-ai/k8sgpt-operator#876); the chart additionally grants the operator ServiceAccount `secrets` get/list/watch in exactly these namespaces. The listed namespaces must already exist at install time (Helm fails to render a `Role` in a missing namespace). A `K8sGPT` resource in a namespace outside this list still reconciles (Secret reads go through the uncached API reader), but its Secret rotations are not detected via watch. Empty = cluster-wide cache (default) | `[]` |
+| `dynamicRBAC.enabled` | Create a ServiceAccount, ClusterRole and ClusterRoleBinding per K8sGPT workload | `true` |
+| `k8sgpt.serviceAccountAnnotations` | Annotations for the static k8sgpt ServiceAccount when dynamic RBAC is disabled | `{}` |
 | `serviceMonitor.enabled` |  | `false`                                                                       |
 | `serviceMonitor.additionalLabels` |  | `{}`                                                                          |
 | `grafanaDashboard.enabled` |  | `false`                                                                       |
@@ -41,6 +43,7 @@ controls.
 | `grafanaDashboard.folder.name` |  | `"ai"`                                                                        |
 | `grafanaDashboard.label.key` |  | `"grafana_dashboard"`                                                         |
 | `grafanaDashboard.label.value` |  | `"1"`                                                                         |
+| `controllerManager.serviceAccount.annotations` | Annotations for the controller manager ServiceAccount | `{}` |
 | `controllerManager.kubeRbacProxy.enabled` | Enable kube-rbac-proxy for RBAC-protected HTTPS metrics | `true` |
 | `controllerManager.kubeRbacProxy.containerSecurityContext.allowPrivilegeEscalation` |  | `false`                                                                       |
 | `controllerManager.kubeRbacProxy.containerSecurityContext.capabilities.drop` |  | `["ALL"]`                                                                     |
