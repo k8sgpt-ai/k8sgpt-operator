@@ -81,7 +81,8 @@ func (s *CloudEventsSink) Emit(results v1alpha1.ResultSpec) error {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	// Every 2xx status code means success; anything else is an error.
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return fmt.Errorf("failed to send report: %s", resp.Status)
 	}
 
