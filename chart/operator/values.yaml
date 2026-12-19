@@ -24,6 +24,13 @@ dynamicRBAC:
 secretCache:
   namespaces: []
 
+## Annotations for the static k8sgpt ServiceAccount created when
+## dynamicRBAC.enabled is false. Use this for cloud workload identity (for
+## example azure.workload.identity/client-id) when the operator does not manage
+## the ServiceAccount itself.
+k8sgpt:
+  serviceAccountAnnotations: {}
+
 serviceMonitor:
   enabled: false
   additionalLabels: {}
