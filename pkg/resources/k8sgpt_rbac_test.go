@@ -244,6 +244,22 @@ func Test_GetServiceAccount_IRSA(t *testing.T) {
 		sa.Annotations["eks.amazonaws.com/role-arn"])
 }
 
+func Test_GetServiceAccount_CustomAnnotations(t *testing.T) {
+	config := newTestConfig("test-ns")
+	config.Spec.ServiceAccountAnnotations = map[string]string{
+		"example.com/team": "platform",
+	}
+	config.Spec.ExtraOptions = &v1alpha1.ExtraOptionsRef{
+		ServiceAccountIRSA: "arn:aws:iam::123456789012:role/test-role",
+	}
+
+	sa, err := GetServiceAccount(config, "my-sa")
+	require.NoError(t, err)
+	assert.Equal(t, "platform", sa.Annotations["example.com/team"])
+	assert.Equal(t, "arn:aws:iam::123456789012:role/test-role",
+		sa.Annotations["eks.amazonaws.com/role-arn"])
+}
+
 // ---------------------------------------------------------------------------
 // GetClusterRole
 // ---------------------------------------------------------------------------

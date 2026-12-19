@@ -363,6 +363,43 @@ EOF
 
 <details>
 
+<summary>Annotating the K8sGPT ServiceAccount</summary>
+
+`spec.serviceAccountAnnotations` adds annotations to the ServiceAccount that the
+operator creates for the K8sGPT workload when dynamic RBAC is enabled (the
+default). Use it for cloud workload identity integrations that read their
+configuration from ServiceAccount annotations, such as AWS IRSA
+(`eks.amazonaws.com/role-arn`) or Azure Workload Identity
+(`azure.workload.identity/client-id`).
+
+```yaml
+apiVersion: core.k8sgpt.ai/v1alpha1
+kind: K8sGPT
+metadata:
+  name: k8sgpt-sample
+  namespace: k8sgpt-operator-system
+spec:
+  serviceAccountAnnotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/k8sgpt-role
+  ai:
+    enabled: true
+    model: anthropic.claude-3-sonnet-20240229-v1:0
+    region: eu-west-2
+    backend: amazonbedrock
+  noCache: false
+  repository: ghcr.io/k8sgpt-ai/k8sgpt
+  version: v0.4.32
+```
+
+When dynamic RBAC is disabled (`dynamicRBAC.enabled=false`), the operator does
+not create the ServiceAccount; annotate the static Helm-managed `k8sgpt`
+ServiceAccount through `k8sgpt.serviceAccountAnnotations` in the chart values
+instead.
+
+</details>
+
+<details>
+
 <summary>Amazon Bedrock</summary>
 
 1. Install the operator from the [Installation](#installation) section.

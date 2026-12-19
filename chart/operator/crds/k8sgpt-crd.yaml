@@ -771,6 +771,19 @@ spec:
                         type: string
                     type: object
                 type: object
+              serviceAccountAnnotations:
+                additionalProperties:
+                  type: string
+                description: |-
+                  ServiceAccountAnnotations adds annotations to the ServiceAccount that the
+                  operator creates for the K8sGPT workload when dynamic RBAC is enabled.
+                  This is the primary hook for cloud workload identity integrations such as
+                  Azure Workload Identity (azure.workload.identity/client-id) and AWS IRSA.
+                  When dynamic RBAC is disabled, configure the static Helm-managed
+                  ServiceAccount instead (k8sgpt.serviceAccountAnnotations).
+                  If extraOptions.serviceAccountIRSA is set, it takes precedence over an
+                  eks.amazonaws.com/role-arn entry in this map.
+                type: object
               sink:
                 properties:
                   channel:
