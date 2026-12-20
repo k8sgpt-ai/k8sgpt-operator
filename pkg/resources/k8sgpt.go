@@ -445,6 +445,13 @@ func GetDeployment(config v1alpha1.K8sGPT, outOfClusterMode bool, secretReader c
 		}
 	}
 
+	// Secrets for pulling the K8sGPT image from a private registry. They are set
+	// on the pod, so they apply whichever ServiceAccount the pod runs with.
+	var imagePullSecrets []corev1.LocalObjectReference
+	for _, secret := range config.Spec.ImagePullSecrets {
+		imagePullSecrets = append(imagePullSecrets, corev1.LocalObjectReference{Name: secret.Name})
+	}
+
 	deployment := appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        config.Name,
@@ -476,6 +483,7 @@ func GetDeployment(config v1alpha1.K8sGPT, outOfClusterMode bool, secretReader c
 				},
 				Spec: corev1.PodSpec{
 					ServiceAccountName: serviceAccountName,
+					ImagePullSecrets:   imagePullSecrets,
 					Containers: []corev1.Container{
 						{
 							Name:            "k8sgpt",

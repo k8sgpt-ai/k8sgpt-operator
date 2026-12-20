@@ -1115,6 +1115,58 @@ func TestGetDeployment_OperatorOwnsChecksumAnnotation(t *testing.T) {
 	assert.Len(t, actualChecksum, 64, "operator should set correct SHA-256 checksum")
 }
 
+func TestGetDeployment_WithImagePullSecrets(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, appsv1.AddToScheme(scheme))
+	require.NoError(t, v1.AddToScheme(scheme))
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	testCases := []struct {
+		name       string
+		kubeconfig *v1alpha1.SecretRef
+	}{
+		{
+			name: "in cluster",
+		},
+		{
+			// With a kubeconfig the pod does not use the K8sGPT ServiceAccount,
+			// so the pull secrets must be set on the pod itself.
+			name:       "with kubeconfig",
+			kubeconfig: &v1alpha1.SecretRef{Name: "test-kubeconfig-secret", Key: "kubeconfig"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := v1alpha1.K8sGPT{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-k8sgpt",
+					Namespace: "test-namespace",
+				},
+				Spec: v1alpha1.K8sGPTSpec{
+					Repository: "registry.example.com/k8sgpt",
+					Version:    "v0.4.1",
+					ImagePullSecrets: []v1alpha1.ImagePullSecrets{
+						{Name: "registry-a"},
+						{Name: "registry-b"},
+					},
+					Kubeconfig: tc.kubeconfig,
+					AI: &v1alpha1.AISpec{
+						Backend: "openai",
+						Model:   "gpt-4o-mini",
+					},
+				},
+			}
+
+			deployment, err := GetDeployment(config, tc.kubeconfig != nil, fakeClient, "test-sa")
+			require.NoError(t, err)
+
+			assert.Equal(t, []v1.LocalObjectReference{{Name: "registry-a"}, {Name: "registry-b"}},
+				deployment.Spec.Template.Spec.ImagePullSecrets)
+		})
+	}
+}
+
 func TestSync_DestroyOp_SucceedsWhenSecretAlreadyDeleted(t *testing.T) {
 	// Regression test for the DestroyOp ordering fix.
 	// Before the fix, GetDeployment() was called unconditionally and returned an error
