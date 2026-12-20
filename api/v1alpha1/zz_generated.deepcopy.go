@@ -395,6 +395,13 @@ func (in *K8sGPTSpec) DeepCopyInto(out *K8sGPTSpec) {
 		*out = new(ExtraOptionsRef)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.ServiceAccountAnnotations != nil {
+		in, out := &in.ServiceAccountAnnotations, &out.ServiceAccountAnnotations
+		*out = make(map[string]string, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
+		}
+	}
 	if in.Sink != nil {
 		in, out := &in.Sink, &out.Sink
 		*out = new(WebhookRef)

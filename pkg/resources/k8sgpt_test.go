@@ -116,6 +116,123 @@ func Test_ServiceAccountShouldNotBeSynced(t *testing.T) {
 	assert.NotNil(t, existSA)
 	assert.NotNil(t, existSA.AutomountServiceAccountToken)
 }
+
+func Test_ServiceAccountAnnotationsShouldBeSynced(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1.AddToScheme(scheme))
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	ctx := context.Background()
+
+	existing := &v1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "k8sgpt",
+			Namespace: "test-ns",
+			Annotations: map[string]string{
+				"example.com/existing": "keep",
+			},
+		},
+		AutomountServiceAccountToken: pointer.Bool(true),
+	}
+	require.NoError(t, fakeClient.Create(ctx, existing))
+
+	desired := existing.DeepCopy()
+	desired.Annotations["example.com/new"] = "added"
+	desired.Annotations["example.com/identity"] = "client-id"
+
+	require.NoError(t, doSync(ctx, fakeClient, desired))
+
+	updated := &v1.ServiceAccount{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(existing), updated))
+	assert.Equal(t, "keep", updated.Annotations["example.com/existing"])
+	assert.Equal(t, "added", updated.Annotations["example.com/new"])
+	assert.Equal(t, "client-id", updated.Annotations["example.com/identity"])
+	assert.NotNil(t, updated.AutomountServiceAccountToken)
+	assert.True(t, *updated.AutomountServiceAccountToken)
+}
+
+func Test_ServiceAccountAnnotationsRemovalShouldBeSynced(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1.AddToScheme(scheme))
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	ctx := context.Background()
+
+	config := newTestConfig("test-ns")
+	config.Spec.ServiceAccountAnnotations = map[string]string{
+		"eks.amazonaws.com/role-arn":        "arn:aws:iam::123456789012:role/test-role",
+		"azure.workload.identity/client-id": "00000000-0000-0000-0000-000000000000",
+	}
+
+	sa, err := GetServiceAccount(config, "k8sgpt-test-ns")
+	require.NoError(t, err)
+	require.NoError(t, doSync(ctx, fakeClient, sa))
+
+	updated := &v1.ServiceAccount{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(sa), updated))
+	assert.Equal(t, "arn:aws:iam::123456789012:role/test-role", updated.Annotations["eks.amazonaws.com/role-arn"])
+	assert.Equal(t, "00000000-0000-0000-0000-000000000000", updated.Annotations["azure.workload.identity/client-id"])
+
+	// Drop the role-arn key from the spec and sync again.
+	config.Spec.ServiceAccountAnnotations = map[string]string{
+		"azure.workload.identity/client-id": "00000000-0000-0000-0000-000000000000",
+	}
+	sa, err = GetServiceAccount(config, "k8sgpt-test-ns")
+	require.NoError(t, err)
+	require.NoError(t, doSync(ctx, fakeClient, sa))
+
+	updated = &v1.ServiceAccount{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(sa), updated))
+	_, removed := updated.Annotations["eks.amazonaws.com/role-arn"]
+	assert.False(t, removed)
+	assert.Equal(t, "00000000-0000-0000-0000-000000000000", updated.Annotations["azure.workload.identity/client-id"])
+	assert.Equal(t, "azure.workload.identity/client-id", updated.Annotations[serviceAccountManagedAnnotationsAnnotation])
+}
+
+func Test_ServiceAccountAnnotationsForeignKeyIsPreserved(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1.AddToScheme(scheme))
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	ctx := context.Background()
+
+	existing := &v1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "k8sgpt-test-ns",
+			Namespace: "test-ns",
+			Annotations: map[string]string{
+				"example.com/existing": "keep",
+			},
+		},
+	}
+	require.NoError(t, fakeClient.Create(ctx, existing))
+
+	config := newTestConfig("test-ns")
+	config.Spec.ServiceAccountAnnotations = map[string]string{
+		"azure.workload.identity/client-id": "client-id",
+	}
+	sa, err := GetServiceAccount(config, "k8sgpt-test-ns")
+	require.NoError(t, err)
+	require.NoError(t, doSync(ctx, fakeClient, sa))
+
+	updated := &v1.ServiceAccount{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(existing), updated))
+	assert.Equal(t, "keep", updated.Annotations["example.com/existing"])
+	assert.Equal(t, "client-id", updated.Annotations["azure.workload.identity/client-id"])
+
+	// Clearing the spec annotation removes what the operator set and leaves
+	// the foreign annotation alone.
+	config.Spec.ServiceAccountAnnotations = nil
+	sa, err = GetServiceAccount(config, "k8sgpt-test-ns")
+	require.NoError(t, err)
+	require.NoError(t, doSync(ctx, fakeClient, sa))
+
+	updated = &v1.ServiceAccount{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(existing), updated))
+	assert.Equal(t, "keep", updated.Annotations["example.com/existing"])
+	_, present := updated.Annotations["azure.workload.identity/client-id"]
+	assert.False(t, present)
+	_, tracked := updated.Annotations[serviceAccountManagedAnnotationsAnnotation]
+	assert.False(t, tracked)
+}
+
 func Test_GetDeploymentWithKubeconfigAndIRSA(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, appsv1.AddToScheme(scheme))

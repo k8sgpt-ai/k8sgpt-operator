@@ -174,14 +174,23 @@ type K8sGPTSpec struct {
 	CustomAnalyzers  []CustomAnalyzer             `json:"customAnalyzers,omitempty"`
 	Filters          []string                     `json:"filters,omitempty"`
 	ExtraOptions     *ExtraOptionsRef             `json:"extraOptions,omitempty"`
-	Sink             *WebhookRef                  `json:"sink,omitempty"`
-	AI               *AISpec                      `json:"ai,omitempty"`
-	RemoteCache      *RemoteCacheRef              `json:"remoteCache,omitempty"`
-	Integrations     *Integrations                `json:"integrations,omitempty"`
-	NodeSelector     map[string]string            `json:"nodeSelector,omitempty"`
-	Tolerations      []corev1.Toleration          `json:"tolerations,omitempty"`
-	TargetNamespace  string                       `json:"targetNamespace,omitempty"`
-	Analysis         *AnalysisConfig              `json:"analysis,omitempty"`
+	// ServiceAccountAnnotations adds annotations to the ServiceAccount that the
+	// operator creates for the K8sGPT workload when dynamic RBAC is enabled.
+	// This is the primary hook for cloud workload identity integrations such as
+	// Azure Workload Identity (azure.workload.identity/client-id) and AWS IRSA.
+	// When dynamic RBAC is disabled, configure the static Helm-managed
+	// ServiceAccount instead (k8sgpt.serviceAccountAnnotations).
+	// If extraOptions.serviceAccountIRSA is set, it takes precedence over an
+	// eks.amazonaws.com/role-arn entry in this map.
+	ServiceAccountAnnotations map[string]string   `json:"serviceAccountAnnotations,omitempty"`
+	Sink                      *WebhookRef         `json:"sink,omitempty"`
+	AI                        *AISpec             `json:"ai,omitempty"`
+	RemoteCache               *RemoteCacheRef     `json:"remoteCache,omitempty"`
+	Integrations              *Integrations       `json:"integrations,omitempty"`
+	NodeSelector              map[string]string   `json:"nodeSelector,omitempty"`
+	Tolerations               []corev1.Toleration `json:"tolerations,omitempty"`
+	TargetNamespace           string              `json:"targetNamespace,omitempty"`
+	Analysis                  *AnalysisConfig     `json:"analysis,omitempty"`
 	// Define the kubeconfig the Deployment must use.
 	// If empty, the Deployment will use the ServiceAccount provided by Kubernetes itself.
 	Kubeconfig *SecretRef `json:"kubeconfig,omitempty"`

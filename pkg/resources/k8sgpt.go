@@ -22,7 +22,9 @@ import (
 	err "errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
+	"strings"
 
 	v1 "k8s.io/api/rbac/v1"
 
@@ -49,10 +51,58 @@ const (
 )
 
 const (
-	dynamicRBACEnvVar          = "K8SGPT_ENABLE_DYNAMIC_RBAC"
-	defaultServiceAccountName  = "k8sgpt"
-	aiSecretChecksumAnnotation = "core.k8sgpt.ai/ai-secret-checksum"
+	dynamicRBACEnvVar                          = "K8SGPT_ENABLE_DYNAMIC_RBAC"
+	defaultServiceAccountName                  = "k8sgpt"
+	aiSecretChecksumAnnotation                 = "core.k8sgpt.ai/ai-secret-checksum"
+	serviceAccountManagedAnnotationsAnnotation = "core.k8sgpt.ai/managed-service-account-annotations"
 )
+
+// managedServiceAccountAnnotationKeys returns a sorted, comma-separated list
+// of the keys in annotations, excluding the operator's own tracking key.
+func managedServiceAccountAnnotationKeys(annotations map[string]string) string {
+	keys := make([]string, 0, len(annotations))
+	for key := range annotations {
+		if key == serviceAccountManagedAnnotationsAnnotation {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ",")
+}
+
+// syncServiceAccountAnnotations merges the desired annotations into the
+// existing ServiceAccount and removes the keys a previous sync set that are
+// no longer desired. Annotations owned by other tools are left alone.
+func syncServiceAccountAnnotations(exist, expect *corev1.ServiceAccount) {
+	if exist.Annotations == nil {
+		exist.Annotations = make(map[string]string)
+	}
+
+	if tracked, ok := exist.Annotations[serviceAccountManagedAnnotationsAnnotation]; ok {
+		for _, key := range strings.Split(tracked, ",") {
+			if key == "" {
+				continue
+			}
+			if _, ok := expect.Annotations[key]; !ok {
+				delete(exist.Annotations, key)
+			}
+		}
+	}
+
+	for key, value := range expect.Annotations {
+		if key == serviceAccountManagedAnnotationsAnnotation {
+			continue
+		}
+		exist.Annotations[key] = value
+	}
+
+	if keys := managedServiceAccountAnnotationKeys(expect.Annotations); keys != "" {
+		exist.Annotations[serviceAccountManagedAnnotationsAnnotation] = keys
+	} else {
+		delete(exist.Annotations, serviceAccountManagedAnnotationsAnnotation)
+	}
+}
 
 // dynamicRBACEnabled returns true when dynamic RBAC resources should be
 // created by the operator.  This is the default behaviour; set the env var
@@ -143,10 +193,18 @@ func GetServiceAccount(config v1alpha1.K8sGPT, serviceAccountName string) (*core
 		},
 	}
 
+	for key, value := range config.Spec.ServiceAccountAnnotations {
+		serviceAccount.ObjectMeta.Annotations[key] = value
+	}
+
 	if config.Spec.ExtraOptions != nil {
 		if config.Spec.ExtraOptions.ServiceAccountIRSA != "" {
 			serviceAccount.ObjectMeta.Annotations["eks.amazonaws.com/role-arn"] = config.Spec.ExtraOptions.ServiceAccountIRSA
 		}
+	}
+
+	if len(serviceAccount.Annotations) > 0 {
+		serviceAccount.Annotations[serviceAccountManagedAnnotationsAnnotation] = managedServiceAccountAnnotationKeys(serviceAccount.Annotations)
 	}
 
 	return serviceAccount, nil
@@ -853,6 +911,18 @@ func doSync(ctx context.Context, clt client.Client, obj client.Object) error {
 		} else if err == nil {
 			mutateFn = func() error {
 				exist.Spec = expect.Spec
+				return nil
+			}
+			obj = exist
+		}
+	case *corev1.ServiceAccount:
+		exist := &corev1.ServiceAccount{}
+		err := clt.Get(context.Background(), client.ObjectKeyFromObject(obj), exist)
+		if err != nil && !errors.IsNotFound(err) {
+			return err
+		} else if err == nil {
+			mutateFn = func() error {
+				syncServiceAccountAnnotations(exist, expect)
 				return nil
 			}
 			obj = exist
