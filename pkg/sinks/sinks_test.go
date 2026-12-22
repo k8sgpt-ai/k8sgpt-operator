@@ -221,7 +221,7 @@ func Test_CloudEventsSinkEmit(t *testing.T) {
 		expectError  bool
 	}{
 		{
-			name: "Successful response",
+			name: "200 OK is success",
 			results: v1alpha1.ResultSpec{
 				Kind: "kind",
 				Name: "name",
@@ -230,7 +230,25 @@ func Test_CloudEventsSinkEmit(t *testing.T) {
 			expectError:  false,
 		},
 		{
-			name: "Failed response",
+			name: "202 Accepted is success",
+			results: v1alpha1.ResultSpec{
+				Kind: "kind",
+				Name: "name",
+			},
+			responseCode: http.StatusAccepted,
+			expectError:  false,
+		},
+		{
+			name: "204 No Content is success",
+			results: v1alpha1.ResultSpec{
+				Kind: "kind",
+				Name: "name",
+			},
+			responseCode: http.StatusNoContent,
+			expectError:  false,
+		},
+		{
+			name: "500 Internal Server Error is failure",
 			results: v1alpha1.ResultSpec{
 				Kind: "kind",
 				Name: "name",
