@@ -496,6 +496,76 @@ Note: ensure that the value of `baseUrl` is a properly constructed [DNS name](ht
 
 </details>
 
+<details>
+
+<summary>Ollama</summary>
+
+1. Install the operator from the [Installation](#installation) section.
+
+2. Install Ollama in the cluster and pull the model you want to use, for example with `ollama pull llama3.1`.
+
+3. Apply the K8sGPT configuration object:
+
+```sh
+kubectl apply -f - << EOF
+apiVersion: core.k8sgpt.ai/v1alpha1
+kind: K8sGPT
+metadata:
+  name: k8sgpt-ollama
+  namespace: k8sgpt-operator-system
+spec:
+  ai:
+    enabled: true
+    model: llama3.1
+    backend: ollama
+    baseUrl: http://ollama.ollama.svc.cluster.local:11434
+  noCache: false
+  repository: ghcr.io/k8sgpt-ai/k8sgpt
+  version: v0.4.41
+EOF
+```
+
+</details>
+
+<details>
+
+<summary>Anthropic</summary>
+
+1. Install the operator from the [Installation](#installation) section.
+
+2. Create secret:
+
+```sh
+kubectl create secret generic k8sgpt-sample-secret --from-literal=anthropic-api-key=$ANTHROPIC_TOKEN -n k8sgpt-operator-system
+```
+
+3. Apply the K8sGPT configuration object:
+
+```sh
+kubectl apply -f - << EOF
+apiVersion: core.k8sgpt.ai/v1alpha1
+kind: K8sGPT
+metadata:
+  name: k8sgpt-anthropic
+  namespace: k8sgpt-operator-system
+spec:
+  ai:
+    enabled: true
+    secret:
+      name: k8sgpt-sample-secret
+      key: anthropic-api-key
+    model: claude-sonnet-4-6
+    backend: anthropic
+  noCache: false
+  repository: ghcr.io/k8sgpt-ai/k8sgpt
+  version: v0.4.41
+EOF
+```
+
+Note: set `version` to v0.4.36 or later. If you leave it out, the operator uses the image tag `latest`, which is older. A version before v0.4.34 doesn't know this backend and sends the request with your key to OpenAI. Up to v0.4.41, use a Claude model up to 4.6, because newer ones reject the `temperature` and `top_k` values that these versions send.
+
+</details>
+
 ## K8sGPT Configuration Options
 
 <details>
