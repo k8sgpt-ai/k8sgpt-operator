@@ -55,7 +55,7 @@ func (s *SlackSink) Configure(config v1alpha1.K8sGPT, c Client, sinkSecretValue 
 }
 
 func (s *SlackSink) Emit(results v1alpha1.ResultSpec) error {
-	message := buildSlackMessage(results.Kind, results.Name, results.Details, s.K8sGPT)
+	message := buildSlackMessage(results.Kind, results.Name, reportText(results), s.K8sGPT)
 	payload, err := json.Marshal(message)
 	if err != nil {
 		return err

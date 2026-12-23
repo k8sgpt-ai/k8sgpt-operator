@@ -1,6 +1,7 @@
 package sinks
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -279,6 +280,37 @@ func Test_CloudEventsSinkEmit(t *testing.T) {
 			} else {
 				assert.NoError(t, err)
 			}
+		})
+	}
+}
+
+// Without AI a Result has no details, and the report must name the problem itself.
+func Test_ReportWithoutDetails(t *testing.T) {
+	for _, sinkType := range []string{"slack", "mattermost", "cloudevents"} {
+		t.Run(sinkType, func(t *testing.T) {
+			var body string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, _ := io.ReadAll(r.Body)
+				body = string(data)
+			}))
+			defer server.Close()
+
+			sink := NewSink(sinkType)
+			sink.Configure(v1alpha1.K8sGPT{Spec: v1alpha1.K8sGPTSpec{Sink: &v1alpha1.WebhookRef{Endpoint: server.URL}}}, *NewClient(2 * time.Second), "")
+			result := v1alpha1.ResultSpec{
+				Kind:  "Pod",
+				Name:  "default/web",
+				Error: []v1alpha1.Failure{{Text: "first problem"}, {Text: "second problem"}},
+			}
+
+			assert.NoError(t, sink.Emit(result))
+			assert.Contains(t, body, "1. first problem")
+			assert.Contains(t, body, "2. second problem")
+
+			result.Details = "explanation from the AI backend"
+			assert.NoError(t, sink.Emit(result))
+			assert.Contains(t, body, "explanation from the AI backend")
+			assert.NotContains(t, body, "first problem")
 		})
 	}
 }
