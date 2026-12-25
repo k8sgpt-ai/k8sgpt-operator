@@ -22,6 +22,7 @@ import (
 	err "errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -791,6 +792,42 @@ func GetDeployment(config v1alpha1.K8sGPT, outOfClusterMode bool, secretReader c
 	return &deployment, nil
 }
 
+// dynamicServiceAccountName returns the name of the ServiceAccount that all K8sGPTs in a namespace use.
+func dynamicServiceAccountName(config v1alpha1.K8sGPT) string {
+	return fmt.Sprintf("k8sgpt-%s", config.Namespace)
+}
+
+// sharesRBAC reports whether another K8sGPT in the namespace still needs the ServiceAccount, the
+// ClusterRole and the ClusterRoleBinding. If they are deleted and created again, the ServiceAccount
+// has a new UID, and the API server rejects the tokens of the pods that are already running.
+func sharesRBAC(ctx context.Context, c client.Client, config v1alpha1.K8sGPT) (bool, error) {
+	var k8sgpts v1alpha1.K8sGPTList
+	if err := c.List(ctx, &k8sgpts, client.InNamespace(config.Namespace)); err != nil {
+		return false, err
+	}
+	for _, other := range k8sgpts.Items {
+		if other.Name != config.Name && other.DeletionTimestamp.IsZero() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// disownServiceAccount removes the owner reference to config from the shared ServiceAccount.
+// Otherwise the garbage collector deletes it together with the K8sGPT that created it.
+func disownServiceAccount(ctx context.Context, c client.Client, config v1alpha1.K8sGPT) error {
+	serviceAccount := &corev1.ServiceAccount{}
+	key := client.ObjectKey{Namespace: config.Namespace, Name: dynamicServiceAccountName(config)}
+	if err := c.Get(ctx, key, serviceAccount); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	before := serviceAccount.DeepCopy()
+	serviceAccount.OwnerReferences = slices.DeleteFunc(serviceAccount.OwnerReferences, func(owner metav1.OwnerReference) bool {
+		return owner.UID == config.UID
+	})
+	return c.Patch(ctx, serviceAccount, client.MergeFrom(before))
+}
+
 // Sync creates or destroys the resources managed for a K8sGPT config.
 //
 // apiReader is used for all Secret reads (see GetDeployment): pass the
@@ -808,6 +845,18 @@ func Sync(ctx context.Context, c client.Client, apiReader client.Reader,
 	var objs []client.Object
 	outOfClusterMode := config.Spec.Kubeconfig != nil
 	useDynamicRBAC := dynamicRBACEnabled()
+	if useDynamicRBAC && i == DestroyOp {
+		shared, er := sharesRBAC(ctx, c, config)
+		if er != nil {
+			return er
+		}
+		if shared {
+			useDynamicRBAC = false
+			if er := disownServiceAccount(ctx, c, config); er != nil {
+				return er
+			}
+		}
+	}
 	serviceAccountName := defaultServiceAccountName
 	var (
 		clusterRoleName        string
@@ -815,7 +864,7 @@ func Sync(ctx context.Context, c client.Client, apiReader client.Reader,
 	)
 
 	if useDynamicRBAC {
-		serviceAccountName = fmt.Sprintf("k8sgpt-%s", config.Namespace)
+		serviceAccountName = dynamicServiceAccountName(config)
 		clusterRoleName = fmt.Sprintf("%s-clusterrole", serviceAccountName)
 		clusterRoleNameBinding = fmt.Sprintf("%s-binding", clusterRoleName)
 
