@@ -35,6 +35,8 @@ controls.
 | ------------------------ | ----------------------- |-------------------------------------------------------------------------------|
 | `k8sgpt.serviceAccountAnnotations` | Annotations for the static k8sgpt ServiceAccount when dynamic RBAC is disabled | `{}` |
 | `secretCache.namespaces` | Namespaces whose Secrets the operator caches and watches (for restricted-RBAC installs, see k8sgpt-ai/k8sgpt-operator#876); the chart additionally grants the operator ServiceAccount `secrets` get/list/watch in exactly these namespaces. The listed namespaces must already exist at install time (Helm fails to render a `Role` in a missing namespace). A `K8sGPT` resource in a namespace outside this list still reconciles (Secret reads go through the uncached API reader), but its Secret rotations are not detected via watch. Empty = cluster-wide cache (default) | `[]` |
+| `autoRemediation.remediator.create` | Create the ServiceAccount that the operator impersonates to change auto-remediation targets. When `false`, the operator uses its own ServiceAccount, which can only change Deployments | `true` |
+| `autoRemediation.admissionPolicy.enabled` | Install a `ValidatingAdmissionPolicy` that lets only the operator write Mutations, except to approve them. Needs Kubernetes 1.30; skipped on older clusters | `true` |
 | `serviceMonitor.enabled` |  | `false`                                                                       |
 | `serviceMonitor.additionalLabels` |  | `{}`                                                                          |
 | `grafanaDashboard.enabled` |  | `false`                                                                       |

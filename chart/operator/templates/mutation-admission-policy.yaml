@@ -1,0 +1,52 @@
+{{- if and .Values.autoRemediation.admissionPolicy.enabled (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy") }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "chart.fullname" . }}-mutations
+  labels:
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/created-by: k8sgpt-operator
+    app.kubernetes.io/part-of: k8sgpt-operator
+  {{- include "chart.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["core.k8sgpt.ai"]
+      apiVersions: ["*"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["mutations", "mutations/status"]
+  variables:
+  - name: isOperator
+    expression: >-
+      request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ include "chart.fullname" . }}-controller-manager"
+  validations:
+  - expression: variables.isOperator || request.operation == "UPDATE"
+    message: Only the k8sgpt operator can create Mutations.
+  - expression: variables.isOperator || !has(request.subResource) || request.subResource != "status"
+    message: Only the k8sgpt operator can change the status of a Mutation.
+  - expression: >-
+      variables.isOperator || request.operation != "UPDATE" || (
+      has(object.spec) == has(oldObject.spec) && (!has(object.spec) || (
+      has(object.spec.resource) == has(oldObject.spec.resource) && (!has(object.spec.resource) || object.spec.resource == oldObject.spec.resource) &&
+      has(object.spec.result) == has(oldObject.spec.result) && (!has(object.spec.result) || object.spec.result == oldObject.spec.result) &&
+      has(object.spec.resourceGVK) == has(oldObject.spec.resourceGVK) && (!has(object.spec.resourceGVK) || object.spec.resourceGVK == oldObject.spec.resourceGVK))))
+    message: Only spec.approvedPatchHash of a Mutation can be changed.
+  - expression: >-
+      variables.isOperator || request.operation != "UPDATE" || !has(object.metadata.ownerReferences) || (
+      has(oldObject.metadata.ownerReferences) && object.metadata.ownerReferences == oldObject.metadata.ownerReferences)
+    message: The owner of a Mutation cannot be changed.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "chart.fullname" . }}-mutations
+  labels:
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/created-by: k8sgpt-operator
+    app.kubernetes.io/part-of: k8sgpt-operator
+  {{- include "chart.labels" . | nindent 4 }}
+spec:
+  policyName: {{ include "chart.fullname" . }}-mutations
+  validationActions: ["Deny"]
+{{- end }}

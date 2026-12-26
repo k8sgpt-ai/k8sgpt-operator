@@ -10,15 +10,13 @@
 ---
 
 > [!IMPORTANT]
-> ## Auto-remediation is here — now with a real safety gate
+> ## Auto-remediation (alpha)
 >
-> K8sGPT Operator can now repair selected Kubernetes workload image failures automatically. A real live end-to-end run has validated the full path: an AI provider analyzed an `ImagePullBackOff`, the operator generated a one-image repair, Kubernetes rolled out the corrected Deployment, and the `Mutation` reached `Successful`.
+> The operator can repair workloads whose container image cannot be pulled. It is off by default, and once enabled it only **proposes** changes until you choose `mode: Approve` or `mode: Auto`.
 >
-> This is deliberately **alpha and opt-in**. The LLM never receives write authority: the operator re-fetches the object, calculates the semantic JSON patch itself, allows exactly one approved image path, dry-runs it with the Kubernetes API server, and rejects stale, broad, or unsafe proposals. Owned Pod findings are repaired through their selected owning workload, so changes update desired state rather than an ephemeral Pod.
+> The model never supplies an image. The operator returns to the last healthy revision, or lets the model choose between references that exist in the same repository. Each change is checked, verified and rolled back if the workload does not become healthy.
 >
-> Get started with [Auto Remediation](./AUTO_REMEDIATION.md) and choose the provider configuration that fits your environment.
-
-<img src="./images/auto-remediation-flow.svg" alt="Animated auto-remediation flow from image-pull failure through DeepSeek, policy gate, Kubernetes rollout, and verification" width="100%" />
+> Read [Auto Remediation](./AUTO_REMEDIATION.md) before you enable it, and its [upgrade notes](./AUTO_REMEDIATION.md#upgrade) if you used it before.
 
 This Operator is designed to enable [K8sGPT](https://github.com/k8sgpt-ai/k8sgpt/) within a Kubernetes cluster.
 It will allow you to create a custom resource that defines the behaviour and scope of a managed K8sGPT workload. Analysis and outputs will also be configurable to enable integration into existing workflows.
@@ -35,14 +33,14 @@ helm install release k8sgpt/k8sgpt-operator -n k8sgpt-operator-system --create-n
 
 ## Auto-remediation quick start
 
-Enable auto-remediation in a `K8sGPT` resource alongside your chosen AI backend and Secret. Provider setup remains independent from the remediation policy; the operator applies the same safeguards to every backend.
+Enable auto-remediation in a `K8sGPT` resource alongside your chosen AI backend and Secret. The sample records proposals without applying them; review them with `kubectl get mutations -o wide`.
 
 ```sh
 kubectl apply -n k8sgpt-operator-system \
   -f config/samples/autoremediation/valid_k8sgpt_remediation_sample.yaml
 ```
 
-For provider-specific manifests, see the [sample configurations](./config/samples/). Read [Auto Remediation](./AUTO_REMEDIATION.md) for the policy model, supported workload types, audit fields, and operational limits before enabling it.
+For provider-specific manifests, see the [sample configurations](./config/samples/). Read [Auto Remediation](./AUTO_REMEDIATION.md) for the modes, supported workload types, permissions and limits before enabling it.
 
 ## Run the example
 

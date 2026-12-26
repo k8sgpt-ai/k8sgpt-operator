@@ -19,8 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/types"
-
 	"github.com/go-logr/logr"
 	corev1alpha1 "github.com/k8sgpt-ai/k8sgpt-operator/api/v1alpha1"
 
@@ -68,7 +66,6 @@ type K8sGPTReconciler struct {
 	SinkClient          *sinks.Client
 	MetricsBuilder      *metricspkg.MetricBuilder
 	EnableResultLogging bool
-	Signal              chan types.InterControllerSignal
 	Recorder            record.EventRecorder
 
 	// APIReader reads directly from the API server, bypassing the manager's
@@ -111,10 +108,10 @@ type cachedClient struct {
 // The cache is keyed per resource rather than held in a single slot. One K8sGPTReconciler serves
 // every K8sGPT in the cluster and each gets its own service address, so a single slot would thrash
 // between them - dialling on every reconcile again, and closing a connection the mutation
-// controller may still hold from another resource's last Signal.
+// controller may still use for another resource.
 //
 // For the same reason the connection is not closed at the end of a reconcile: it is handed to the
-// mutation controller over Signal and may still be in use there. It is closed only when this
+// mutation controller through shared.SetQueryServer and may still be in use there. It is closed only when this
 // resource's address changes, or when the resource is deleted (see closeClientFor).
 func (r *K8sGPTReconciler) clientFor(k8sgpt *corev1alpha1.K8sGPT, address string) (*kclient.Client, error) {
 	key := client.ObjectKeyFromObject(k8sgpt)
@@ -178,12 +175,21 @@ type K8sGPT interface {
 	setNext(K8sGPT)
 }
 
-// +kubebuilder:rbac:groups=core.k8sgpt.ai,resources=k8sgpts,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=core.k8sgpt.ai,resources=k8sgpts/status,verbs=get;update;patch
+// The operator reads every kind a finding can refer to. It must also hold the
+// read permissions it grants to K8sGPT workloads. Its writes are limited to the
+// workloads it deploys; remediation targets are written with the separate
+// remediator identity (config/rbac/remediator.yaml).
+
+// +kubebuilder:rbac:groups="*",resources="*",verbs=get;list;watch
+// +kubebuilder:rbac:groups=core.k8sgpt.ai,resources=k8sgpts;results,verbs=create;update;patch;delete
+// +kubebuilder:rbac:groups=core.k8sgpt.ai,resources=k8sgpts/status;results/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=core.k8sgpt.ai,resources=k8sgpts/finalizers,verbs=update
-// +kubebuilder:rbac:groups=core.k8sgpt.ai,resources=results,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="*",resources="*",verbs="*"
-// +kubebuilder:rbac:groups="apiextensions.k8s.io",resources="*",verbs="*"
+// +kubebuilder:rbac:groups="",resources=services;serviceaccounts,verbs=create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=create;update;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings,verbs=create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+
+// Reconcile runs the analysis steps for one K8sGPT resource.
 func (r *K8sGPTReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	_ = log.FromContext(ctx)
 
@@ -197,11 +203,7 @@ func (r *K8sGPTReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	initStep := InitStep{}
 	finalizerStep := FinalizerStep{}
 	configureStep := ConfigureStep{}
-	preAnalysisStep := PreAnalysisStep{
-		// This passes the channel into the pre-analysis step to flag when connection is ready
-		// This in turn is passed to the mutation controller
-		Signal: r.Signal,
-	}
+	preAnalysisStep := PreAnalysisStep{}
 	analysisStep := AnalysisStep{
 		enableResultLogging: r.EnableResultLogging,
 		logger:              instance.logger.WithName("analysis"),

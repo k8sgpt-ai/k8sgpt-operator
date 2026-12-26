@@ -46,9 +46,59 @@ spec:
                     type: boolean
                   autoRemediation:
                     properties:
+                      allowedRepositories:
+                        description: |-
+                          AllowedRepositories lists image repositories that may be proposed besides
+                          the repository the container already uses. An entry is an exact repository
+                          (ghcr.io/acme/app) or a prefix ending in /* (ghcr.io/acme/*).
+                        items:
+                          type: string
+                        type: array
+                      cooldown:
+                        default: 10m
+                        description: Cooldown is the minimum time between two changes
+                          to the same target.
+                        type: string
                       enabled:
                         default: false
+                        description: |-
+                          Enabled also acts as the kill switch: when false the operator stops all
+                          remediation writes, including those of Mutations already in progress.
                         type: boolean
+                      maxAttempts:
+                        default: 2
+                        description: MaxAttempts limits how many changes are tried
+                          for one failing image.
+                        minimum: 1
+                        type: integer
+                      maxInFlight:
+                        default: 1
+                        description: |-
+                          MaxInFlight limits how many unverified changes may exist in the cluster
+                          before this K8sGPT starts another one.
+                        minimum: 1
+                        type: integer
+                      mode:
+                        default: Propose
+                        description: |-
+                          Mode is Propose (record only), Approve (apply after a human approves the
+                          exact patch) or Auto (apply unattended).
+                        enum:
+                        - Propose
+                        - Approve
+                        - Auto
+                        type: string
+                      registryLookup:
+                        default: Anonymous
+                        description: |-
+                          RegistryLookup lets the operator query the registry of the failing image to
+                          confirm which references exist. PullSecrets additionally authenticates with
+                          the imagePullSecrets named in the pod template.
+                        enum:
+                        - Disabled
+                        - Anonymous
+                        - PullSecrets
+                        type: string
                       resources:
                         default:
                         - Pod
@@ -56,9 +106,9 @@ spec:
                         description: |-
                           Resources is an exact allowlist of target resource selectors. Use Kind for
                           legacy matching, group/Kind (for example apps/Deployment), or
-                          group/version/Kind (for example apps/v1/Deployment or v1/ConfigMap).
-                          An enabled selector only makes a finding eligible; automatic execution
-                          remains deny-by-default until a matching GVK policy is registered.
+                          group/version/Kind (for example apps/v1/Deployment).
+                          An enabled selector only makes a finding eligible; the remediation policy
+                          decides whether a change is allowed.
                         items:
                           type: string
                         type: array
@@ -67,6 +117,12 @@ spec:
                         description: |-
                           Deprecated: textual similarity is retained for API compatibility only.
                           Execution is authorized by the deterministic remediation policy.
+                        type: string
+                      verificationTimeout:
+                        default: 10m
+                        description: |-
+                          VerificationTimeout is how long a change may take to become healthy before
+                          it is rolled back.
                         type: string
                     required:
                     - enabled

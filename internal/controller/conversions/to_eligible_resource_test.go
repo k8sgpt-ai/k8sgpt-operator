@@ -1,6 +1,7 @@
 package conversions
 
 import (
+	"context"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -29,7 +30,7 @@ func TestResultsToEligibleResourcesHonorsConfiguredResourceKinds(t *testing.T) {
 		result("deployment-result", "Deployment", "default/deployment"),
 	}}
 
-	eligible := ResultsToEligibleResources(config, client, scheme, discardLogger(), results)
+	eligible := ResultsToEligibleResources(context.Background(), config, client, scheme, discardLogger(), results)
 
 	if len(eligible) != 1 {
 		t.Fatalf("eligible resources = %d, want 1", len(eligible))
@@ -50,7 +51,7 @@ func TestResultsToEligibleResourcesUsesExactConfiguredKindMatch(t *testing.T) {
 		}},
 	}
 
-	eligible := ResultsToEligibleResources(config, client, scheme, discardLogger(), &corev1alpha1.ResultList{
+	eligible := ResultsToEligibleResources(context.Background(), config, client, scheme, discardLogger(), &corev1alpha1.ResultList{
 		Items: []corev1alpha1.Result{result("pod-result", "Pod", "default/pod")},
 	})
 
@@ -66,7 +67,7 @@ func TestResultsToEligibleResourcesResolvesPodFindingToEnabledDeployment(t *test
 	replicaSet := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "checkout-abc", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: deployment.Name, Controller: &controller}}}}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "checkout-abc-123", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: replicaSet.Name, Controller: &controller}}}}
 	rc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(deployment, replicaSet, pod).Build()
-	eligible := ResultsToEligibleResources(remediationConfig("Deployment"), rc, scheme, discardLogger(), &corev1alpha1.ResultList{Items: []corev1alpha1.Result{result("pod-result", "Pod", "default/checkout-abc-123")}})
+	eligible := ResultsToEligibleResources(context.Background(), remediationConfig("Deployment"), rc, scheme, discardLogger(), &corev1alpha1.ResultList{Items: []corev1alpha1.Result{result("pod-result", "Pod", "default/checkout-abc-123")}})
 	if len(eligible) != 1 {
 		t.Fatalf("eligible resources = %d, want 1", len(eligible))
 	}
@@ -86,7 +87,7 @@ func TestResultsToEligibleResourcesRejectsMalformedResultNames(t *testing.T) {
 
 	for _, name := range []string{"", "pod", "default/pod/extra"} {
 		t.Run(name, func(t *testing.T) {
-			eligible := ResultsToEligibleResources(config, client, scheme, discardLogger(), &corev1alpha1.ResultList{
+			eligible := ResultsToEligibleResources(context.Background(), config, client, scheme, discardLogger(), &corev1alpha1.ResultList{
 				Items: []corev1alpha1.Result{result("pod-result", "Pod", name)},
 			})
 			if len(eligible) != 0 {
@@ -107,7 +108,7 @@ func TestResultsToEligibleResourcesSkipsUnsupportedConfiguredKinds(t *testing.T)
 		}},
 	}
 
-	eligible := ResultsToEligibleResources(config, client, scheme, discardLogger(), &corev1alpha1.ResultList{
+	eligible := ResultsToEligibleResources(context.Background(), config, client, scheme, discardLogger(), &corev1alpha1.ResultList{
 		Items: []corev1alpha1.Result{result("service-result", "Service", "default/service")},
 	})
 
@@ -127,7 +128,7 @@ func TestResultsToEligibleResourcesResolvesGenericQualifiedTargetRef(t *testing.
 		APIVersion: "v1", Kind: "ConfigMap", Namespace: "default", Name: "settings",
 	}
 
-	eligible := ResultsToEligibleResources(config, rc, scheme, discardLogger(), &corev1alpha1.ResultList{Items: []corev1alpha1.Result{item}})
+	eligible := ResultsToEligibleResources(context.Background(), config, rc, scheme, discardLogger(), &corev1alpha1.ResultList{Items: []corev1alpha1.Result{item}})
 	if len(eligible) != 1 {
 		t.Fatalf("eligible resources = %d, want 1", len(eligible))
 	}
@@ -145,7 +146,7 @@ func TestResultsToEligibleResourcesResolvesLegacyResultWithUniqueFullyQualifiedS
 		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "settings", Namespace: "default"}},
 	).Build()
 	item := result("config-result", "ConfigMap", "default/settings")
-	eligible := ResultsToEligibleResources(remediationConfig("v1/ConfigMap"), rc, scheme, discardLogger(), &corev1alpha1.ResultList{Items: []corev1alpha1.Result{item}})
+	eligible := ResultsToEligibleResources(context.Background(), remediationConfig("v1/ConfigMap"), rc, scheme, discardLogger(), &corev1alpha1.ResultList{Items: []corev1alpha1.Result{item}})
 	if len(eligible) != 1 || eligible[0].ObjectRef.APIVersion != "v1" || eligible[0].ObjectRef.Kind != "ConfigMap" {
 		t.Fatalf("legacy fully-qualified ConfigMap target was not resolved: %#v", eligible)
 	}
@@ -155,7 +156,7 @@ func TestResultsToEligibleResourcesRejectsAmbiguousLegacySelectors(t *testing.T)
 	scheme := testScheme(t)
 	rc := fake.NewClientBuilder().WithScheme(scheme).Build()
 	item := result("config-result", "ConfigMap", "default/settings")
-	eligible := ResultsToEligibleResources(remediationConfig("v1/ConfigMap", "example.io/v1/ConfigMap"), rc, scheme, discardLogger(), &corev1alpha1.ResultList{Items: []corev1alpha1.Result{item}})
+	eligible := ResultsToEligibleResources(context.Background(), remediationConfig("v1/ConfigMap", "example.io/v1/ConfigMap"), rc, scheme, discardLogger(), &corev1alpha1.ResultList{Items: []corev1alpha1.Result{item}})
 	if len(eligible) != 0 {
 		t.Fatalf("ambiguous legacy target must not be resolved: %#v", eligible)
 	}
@@ -172,7 +173,7 @@ func TestResultsToEligibleResourcesResolvesClusterScopedTargetRef(t *testing.T) 
 		APIVersion: "v1", Kind: "Namespace", Name: "production",
 	}
 
-	eligible := ResultsToEligibleResources(config, rc, scheme, discardLogger(), &corev1alpha1.ResultList{Items: []corev1alpha1.Result{item}})
+	eligible := ResultsToEligibleResources(context.Background(), config, rc, scheme, discardLogger(), &corev1alpha1.ResultList{Items: []corev1alpha1.Result{item}})
 	if len(eligible) != 1 {
 		t.Fatalf("eligible resources = %d, want 1", len(eligible))
 	}

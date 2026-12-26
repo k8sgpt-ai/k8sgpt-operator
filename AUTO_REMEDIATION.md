@@ -1,10 +1,8 @@
 # Auto Remediation
 
-Status: Alpha. Auto remediation is experimental and must not be relied on for production changes without independent review.
+Status: Alpha. By default the operator only proposes changes. Do not let it apply changes to production workloads without independent review.
 
-The operator can create a `Mutation` proposal for any standard API resource when the analyzer supplies an exact target reference. Automatic execution is intentionally narrower: it is deny-by-default and currently has image-only policies for unowned `Pod`, `Deployment`, `DaemonSet`, `StatefulSet`, `ReplicaSet`, `Job`, and `CronJob` findings. Owned Pods are rejected: target the owning workload directly.
-
-Pod findings owned by a selected workload are resolved to that workload before a proposal is requested (for example, `Pod` → `ReplicaSet` → `Deployment`). This changes desired state and allows Kubernetes to perform a normal rollout.
+Auto-remediation repairs one kind of failure: a workload whose container image cannot be pulled (`ErrImagePull`, `ImagePullBackOff`, `InvalidImageName`). It replaces that one image reference and nothing else.
 
 ## Enable it
 
@@ -18,111 +16,102 @@ spec:
   ai:
     autoRemediation:
       enabled: true
-      similarityRequirement: "90"
+      mode: Propose
       resources:
         - Pod
         - Deployment
 ```
 
-`enabled` turns the feature on. `resources` is an exact allowlist of resource selectors. Use a legacy `Kind` (`Deployment`), `group/Kind` (`apps/Deployment`), or an exact `group/version/Kind` (`apps/v1/Deployment`, `v1/ConfigMap`). A selector lets the operator create a proposal; it does not grant mutation rights. The matching GVK must also have a registered policy.
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Turns the feature on. Setting it to `false` stops all writes to workloads, including rollbacks, for changes in progress. |
+| `mode` | `Propose` | `Propose` records proposals only. `Approve` applies a change once a person approves that exact patch. `Auto` applies changes unattended. |
+| `resources` | `Pod`, `Deployment` | Kinds that may be remediated: `Kind`, `group/Kind` or `group/version/Kind`. |
+| `allowedRepositories` | none | Image repositories that may be used besides the one the container already uses. An exact repository (`ghcr.io/acme/app`) or a prefix (`ghcr.io/acme/*`). |
+| `registryLookup` | `Anonymous` | Whether the operator asks the registry of the failing image which references exist. `PullSecrets` signs in with the `imagePullSecrets` of the pod template. `Disabled` makes no requests. |
+| `maxAttempts` | `2` | Changes tried for one failing image before giving up. |
+| `cooldown` | `10m` | Minimum time between two changes to the same target. |
+| `verificationTimeout` | `10m` | Time a change has to become healthy before it is rolled back. |
+| `maxInFlight` | `1` | Unverified changes allowed in the whole cluster before another one starts. |
 
-`similarityRequirement` is retained for CRD compatibility but no longer authorizes execution. Whole-manifest textual similarity is not a safety proof: YAML formatting, field order, generated fields, and unrelated changes can affect it.
+## Review and approve
 
-## Safety model and lifecycle
-
-The intended lifecycle is:
-
-1. An allowlisted finding with an exact target creates a `Mutation` proposal with the original resource configuration and the proposed target configuration. This works for namespaced and cluster-scoped standard API resources.
-2. Immediately before execution, the operator fetches the target again and admits only a semantic JSON patch that passes the policy gate: exact GVK/name/namespace, unchanged UID and resource version, one changed path, and an allowlisted container or init-container image field. All other proposals are aborted and are not applied.
-3. The API server dry-runs the computed patch before it is persisted. The real patch includes a resource-version test, so a concurrent update fails rather than applying a decision made from stale state.
-4. For Deployments, the executor also requires the new generation to be observed and the desired replicas available before the finding can be considered resolved. The operator then observes the related result to determine whether remediation was successful.
-
-The generic resolver and executor support all standard API resources, but the field-level policy registry is intentionally narrow. Each registered workload policy permits exactly one container or init-container image replacement. A selected resource without a registered GVK policy must opt in with an object-local exact-path annotation; otherwise it is explicitly aborted rather than being patched generically. Future work should add reviewed, resource-specific policies and post-change health verification. Changes outside the policy remain proposals for human review rather than being applied automatically.
-
-### Opting another standard resource into remediation
-
-For a standard API resource without a built-in GVK policy, its owner can opt
-in to an exact, single-field remediation with the
-`core.k8sgpt.ai/auto-remediation-allowed-paths` annotation. Its value is a
-comma-separated list of RFC 6901 JSON Pointer paths. The K8sGPT resource must
-still select the resource GVK and the policy gate still rejects identity,
-metadata, security, ownership, status, and multi-path changes.
-
-```yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: application-settings
-  annotations:
-    core.k8sgpt.ai/auto-remediation-allowed-paths: /data/log-level
-data:
-  log-level: info
+```sh
+kubectl get mutations -o wide
+kubectl patch mutation <name> --type=merge \
+  -p '{"spec":{"approvedPatchHash":"<status.patchHash>"}}'
 ```
 
-This permits a proposal that changes only `/data/log-level`; it does not grant
-access to any other ConfigMap field or to another object.
+The hash covers the target, the container, the current image and the proposed image. If any of them changes, the approval no longer applies. Status updates and scaling do not affect it.
 
-## Exact target identity
+## How an image is chosen
 
-`Result.spec.targetRef` is an optional, backward-compatible reference to the
-object that produced a finding. New analyzers should populate all of its
-fields: `apiVersion`, `kind`, `namespace` (empty for cluster-scoped objects),
-`name`, `uid`, and `resourceVersion`.
+The operator collects images that are known to exist, in this order:
 
-The legacy `spec.kind` and `spec.name` fields remain supported for reporting.
-For generic remediation, prefer `targetRef`. During analyzer migration, the
-operator can also resolve a legacy result when `resources` contains exactly one
-fully qualified matching selector (for example `v1/ConfigMap`) and the legacy
-name is unambiguous. It rejects bare/group-only and ambiguous selectors rather
-than guessing a GVK, then re-fetches the object and snapshots its UID and
-resource version before proposing a change.
+1. The image of an earlier revision of the workload that still has available pods. The operator returns to it without asking the model.
+2. Images of earlier revisions that no longer run, if the registry confirms them.
+3. Up to eight tags of the same repository that resemble the failing tag.
 
-```yaml
-spec:
-  kind: Deployment # legacy display field
-  name: default/web # legacy display field
-  targetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    namespace: default
-    name: web
-    uid: 4b07b05f-75c2-4f5b-9c1d-2ccf0a7b26e6
-    resourceVersion: "123"
+For 2 and 3 the model chooses a number from the list, or declines. It cannot supply an image. It receives the container name, the image references, the reason and the finding text. It does not receive the manifest. With `anonymized: true` the names that the analyzer marked as sensitive are masked in the finding text; container names and image references are not.
+
+The operator proposes nothing when:
+
+- the image exists in the registry, or the registry denied access, is unavailable or is rate limited. Another image would hide the real problem.
+- more than one container of the workload fails.
+- no allowed image is known to exist.
+
+## What can be changed
+
+| Target | Behavior |
+|---|---|
+| Deployment, DaemonSet, CronJob, Pod without a controller | Can be applied |
+| StatefulSet, DaemonSet with `OnDelete` | Proposal only. Kubernetes does not replace the failing pods by itself. |
+| Anything managed by Argo CD, Flux or Helm | Proposal only. Change the source instead. |
+| Job, ReplicaSet, targets of another controller | Not supported. The change would be rejected, reverted or have no effect. |
+
+A finding for a pod is resolved to the object that defines its desired state, for example Pod → ReplicaSet → Deployment. Each target has one `Mutation`, however many of its pods fail.
+
+## Lifecycle
+
+| Phase | Meaning |
+|---|---|
+| 0 Not started | Waiting to make a proposal |
+| 6 Proposed | Recorded in `status`; waiting for approval, a free slot, or a manual change |
+| 1 Applying | The intent is recorded; the patch follows |
+| 2 Applied, 4 Verifying | Waiting for the rollout |
+| 3 Successful | Every replica runs the new image and is available, or the failure went away without a change |
+| 7 Rolling back | The change did not become healthy in time |
+| 5 Aborted | No safe change, or somebody else changed the image |
+| 8 Failed | All attempts were rolled back |
+
+The operator checks everything against live objects right before it writes: the switch, the mode, the approval, the target UID and the policy. The patch is dry-run first and fails if the object changed in the meantime. An aborted or failed `Mutation` starts again when the target fails with a different image.
+
+Deleting a `Mutation` cancels it. It does not revert a change that was already applied. A CronJob is verified at its next run and has no verification timeout.
+
+`k8sgpt_remediation_outcomes_total` counts the outcomes `fixed`, `resolved`, `failed` and `declined`.
+
+## Permissions
+
+The operator changes workloads as a separate `remediator` ServiceAccount, which can only get and patch the kinds that can be applied. The operator's own ServiceAccount can read the cluster and write what it deploys: K8sGPT Deployments, Services, ServiceAccounts and their cluster roles.
+
+The Helm chart also installs a `ValidatingAdmissionPolicy` on Kubernetes 1.30 and later. It lets only the operator create Mutations or change their target, owner and status. Other users with update access can only set `approvedPatchHash`. `make deploy` does not install this policy, so restrict access to `mutations` with RBAC there.
+
+The registry lookup connects from the operator to the registry host named in the workload. Loopback and link-local addresses are refused. Use `registryLookup: Disabled` if the operator must not make outbound requests.
+
+## Upgrade
+
+Helm does not upgrade CRDs. Apply them before you upgrade the operator:
+
+```sh
+kubectl apply --server-side --force-conflicts -f chart/operator/crds/
 ```
 
-## Current limits and planned work
+- `mode` defaults to `Propose`. To keep applying changes unattended, set `mode: Auto`.
+- Unfinished Mutations of earlier versions are aborted. Delete old Mutations: they can contain full manifests, including literal secrets.
+- `similarityRequirement` and the `similarityScore`, `originConfiguration` and `targetConfiguration` fields of a Mutation are no longer used.
+- The `core.k8sgpt.ai/auto-remediation-allowed-paths` annotation is no longer supported.
 
-This implementation deliberately does **not** yet provide:
+## Tests
 
-- A human-approval or proposal-only mode. The feature must remain disabled outside carefully controlled alpha use.
-- A complete dry-run/admission audit. `Mutation.status` records the policy decision, changed paths, and apply time; rejection reasons remain in `status.message`.
-- Targeted re-analysis that proves the original finding is resolved. Deployment rollout/availability is checked before success, but a missing `Result` remains the finding-resolution signal.
-- Remediation classes other than one image replacement. Each future class needs its own allowlist, risk limits, dry-run coverage, and end-to-end tests before it can be enabled.
-- Rollback. A `Mutation` records intent but does not restore a previous object version.
-
-The recommended next implementation sequence is: structured Mutation audit fields, proposal-only/approval mode, verification through rollout health plus re-analysis, then one narrowly scoped remediation class at a time.
-
-## System test
-
-Run `make e2e-remediation` on a host with Docker and Kind to exercise the
-current Deployment image policy against a real Kubernetes cluster. The test
-creates a Deployment with a nonexistent image, waits for `ErrImagePull` or
-`ImagePullBackOff`, supplies a deterministic K8sGPT gRPC proposal, then
-asserts that the policy-gated patch makes the Deployment available.
-
-### DeepSeek
-
-Set `ai.backend: deepseek` with a Secret containing the API key. The operator
-uses K8sGPT's OpenAI-compatible client and configures the DeepSeek endpoint
-automatically. The provider is asked only for an existing container name and a
-replacement image; the operator builds the candidate manifest locally and the
-same one-path policy gate authorizes (or rejects) the resulting patch. See
-[the DeepSeek sample](./config/samples/autoremediation/valid_k8sgpt_remediation_deepseek.yaml).
-
-## Mutations and rollback
-
-Mutations are namespaced custom resources that record the intent and lifecycle of a remediation. They are created in the same namespace as the `K8sGPT` resource.
-
-Rollback is not implemented. Deleting a Mutation does not revert a change already applied to the target resource.
-
-See the complete configuration example at [config/samples/autoremediation/valid_k8sgpt_remediation_sample.yaml](./config/samples/autoremediation/valid_k8sgpt_remediation_sample.yaml).
+- `go test ./internal/controller/remediation -run TestEvaluationSet -v` runs the evaluation set: broken workloads with their only acceptable answer, which is often no change. It uses a scripted model. To measure a real one, set `K8SGPT_EVAL_ADDRESS` and `K8SGPT_EVAL_BACKEND` to a running K8sGPT server.
+- `make e2e-remediation` installs the chart on a new Kind cluster and checks proposal, approval, admission, rollout and rollback with a real K8sGPT server.

@@ -17,6 +17,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"time"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -97,20 +99,123 @@ type BackOff struct {
 	MaxRetries int `json:"maxRetries"`
 }
 
+// AutoRemediationMode decides what happens with a remediation proposal.
+type AutoRemediationMode string
+
+const (
+	// AutoRemediationModePropose only records proposals. Nothing is applied.
+	AutoRemediationModePropose AutoRemediationMode = "Propose"
+	// AutoRemediationModeApprove applies a proposal after its exact patch hash is
+	// copied to spec.approvedPatchHash of the Mutation.
+	AutoRemediationModeApprove AutoRemediationMode = "Approve"
+	// AutoRemediationModeAuto applies proposals that pass the policy unattended.
+	AutoRemediationModeAuto AutoRemediationMode = "Auto"
+)
+
+// RegistryLookup controls whether the operator asks the container registry of
+// a failing image which references exist.
+type RegistryLookup string
+
+const (
+	RegistryLookupDisabled    RegistryLookup = "Disabled"
+	RegistryLookupAnonymous   RegistryLookup = "Anonymous"
+	RegistryLookupPullSecrets RegistryLookup = "PullSecrets"
+)
+
 type AutoRemediation struct {
+	// Enabled also acts as the kill switch: when false the operator stops all
+	// remediation writes, including those of Mutations already in progress.
 	// +kubebuilder:default:=false
 	Enabled bool `json:"enabled"`
+	// Mode is Propose (record only), Approve (apply after a human approves the
+	// exact patch) or Auto (apply unattended).
+	// +kubebuilder:validation:Enum=Propose;Approve;Auto
+	// +kubebuilder:default:=Propose
+	Mode AutoRemediationMode `json:"mode,omitempty"`
 	// Deprecated: textual similarity is retained for API compatibility only.
 	// Execution is authorized by the deterministic remediation policy.
 	// +kubebuilder:default="90"
 	SimilarityRequirement string `json:"similarityRequirement"`
 	// Resources is an exact allowlist of target resource selectors. Use Kind for
 	// legacy matching, group/Kind (for example apps/Deployment), or
-	// group/version/Kind (for example apps/v1/Deployment or v1/ConfigMap).
-	// An enabled selector only makes a finding eligible; automatic execution
-	// remains deny-by-default until a matching GVK policy is registered.
+	// group/version/Kind (for example apps/v1/Deployment).
+	// An enabled selector only makes a finding eligible; the remediation policy
+	// decides whether a change is allowed.
 	// +kubebuilder:default:={"Pod","Deployment"}
 	Resources []string `json:"resources"`
+	// AllowedRepositories lists image repositories that may be proposed besides
+	// the repository the container already uses. An entry is an exact repository
+	// (ghcr.io/acme/app) or a prefix ending in /* (ghcr.io/acme/*).
+	AllowedRepositories []string `json:"allowedRepositories,omitempty"`
+	// RegistryLookup lets the operator query the registry of the failing image to
+	// confirm which references exist. PullSecrets additionally authenticates with
+	// the imagePullSecrets named in the pod template.
+	// +kubebuilder:validation:Enum=Disabled;Anonymous;PullSecrets
+	// +kubebuilder:default:=Anonymous
+	RegistryLookup RegistryLookup `json:"registryLookup,omitempty"`
+	// MaxAttempts limits how many changes are tried for one failing image.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default:=2
+	MaxAttempts int `json:"maxAttempts,omitempty"`
+	// Cooldown is the minimum time between two changes to the same target.
+	// +kubebuilder:default:="10m"
+	Cooldown *metav1.Duration `json:"cooldown,omitempty"`
+	// VerificationTimeout is how long a change may take to become healthy before
+	// it is rolled back.
+	// +kubebuilder:default:="10m"
+	VerificationTimeout *metav1.Duration `json:"verificationTimeout,omitempty"`
+	// MaxInFlight limits how many unverified changes may exist in the cluster
+	// before this K8sGPT starts another one.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default:=1
+	MaxInFlight int `json:"maxInFlight,omitempty"`
+}
+
+// The Effective methods apply the defaults in code as well, because objects
+// read through an outdated CRD do not carry them. Unknown modes fail safe.
+
+func (a AutoRemediation) EffectiveMode() AutoRemediationMode {
+	switch a.Mode {
+	case AutoRemediationModeApprove, AutoRemediationModeAuto:
+		return a.Mode
+	}
+	return AutoRemediationModePropose
+}
+
+func (a AutoRemediation) EffectiveRegistryLookup() RegistryLookup {
+	if a.RegistryLookup == "" {
+		return RegistryLookupAnonymous
+	}
+	return a.RegistryLookup
+}
+
+func (a AutoRemediation) EffectiveMaxAttempts() int {
+	if a.MaxAttempts < 1 {
+		return 2
+	}
+	return a.MaxAttempts
+}
+
+func (a AutoRemediation) EffectiveMaxInFlight() int {
+	if a.MaxInFlight < 1 {
+		return 1
+	}
+	return a.MaxInFlight
+}
+
+func (a AutoRemediation) EffectiveCooldown() time.Duration {
+	return durationOr(a.Cooldown, 10*time.Minute)
+}
+
+func (a AutoRemediation) EffectiveVerificationTimeout() time.Duration {
+	return durationOr(a.VerificationTimeout, 10*time.Minute)
+}
+
+func durationOr(d *metav1.Duration, fallback time.Duration) time.Duration {
+	if d == nil || d.Duration <= 0 {
+		return fallback
+	}
+	return d.Duration
 }
 
 type AISpec struct {

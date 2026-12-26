@@ -91,6 +91,9 @@ spec:
       {{- if .Values.controllerManager.manager.enableResultLogging }}
         - --enable-result-logging
       {{- end }}
+      {{- if .Values.autoRemediation.remediator.create }}
+        - --remediation-service-account={{ .Release.Namespace }}/{{ include "chart.fullname" . }}-remediator
+      {{- end }}
       {{- with .Values.secretCache.namespaces }}
         - --secret-cache-namespaces={{ join "," . }}
       {{- end }}
