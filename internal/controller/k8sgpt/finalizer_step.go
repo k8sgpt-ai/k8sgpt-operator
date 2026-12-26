@@ -15,9 +15,11 @@ limitations under the License.
 package k8sgpt
 
 import (
+	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/shared"
 	"github.com/k8sgpt-ai/k8sgpt-operator/pkg/resources"
 	"github.com/k8sgpt-ai/k8sgpt-operator/pkg/utils"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
@@ -47,6 +49,7 @@ func (step *FinalizerStep) execute(instance *K8sGPTInstance) (ctrl.Result, error
 			}
 		}
 		// Release the gRPC connection held for this resource; nothing else will reconcile it.
+		shared.DeleteQueryServer(client.ObjectKeyFromObject(instance.K8sgptConfig))
 		instance.R.closeClientFor(instance.K8sgptConfig)
 
 		// Stop reconciliation as the item is being deleted

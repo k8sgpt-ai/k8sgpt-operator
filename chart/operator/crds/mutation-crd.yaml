@@ -15,20 +15,27 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
+    - jsonPath: .spec.resource.kind
+      name: Kind
+      type: string
+    - jsonPath: .spec.resource.name
+      name: Target
+      type: string
+    - jsonPath: .status.proposedImage
+      name: Proposed Image
+      type: string
     - description: Updates of the autoremediation phase
       jsonPath: .status.message
       name: State
       type: string
-    - description: The similarity score of the autoremediation
-      jsonPath: .spec.similarityScore
-      name: Similarity Score
+    - jsonPath: .status.patchHash
+      name: Patch Hash
+      priority: 1
       type: string
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: |-
-          Display in wide format the autoremediationphase status and similarity score
-          Mutation is the Schema for the mutations API.
+        description: Mutation is the Schema for the mutations API.
         properties:
           apiVersion:
             description: |-
@@ -48,9 +55,19 @@ spec:
           metadata:
             type: object
           spec:
-            description: MutationSpec defines the desired state of Mutation.
+            description: |-
+              MutationSpec identifies the object to remediate. It never carries the change
+              itself: the operator derives that from live cluster state, so writing a
+              Mutation cannot smuggle a change past the policy.
             properties:
+              approvedPatchHash:
+                description: |-
+                  ApprovedPatchHash approves one exact change in Approve mode. Copy it from
+                  status.patchHash; any other proposal needs a new approval.
+                type: string
               originConfiguration:
+                description: 'Deprecated: no longer written or read. Full manifests
+                  can contain secrets.'
                 type: string
               resource:
                 description: ObjectReference contains enough information to let you
@@ -97,6 +114,7 @@ spec:
                 type: object
                 x-kubernetes-map-type: atomic
               resourceGVK:
+                description: ResourceGVK is the group/version of the target.
                 type: string
               result:
                 description: ObjectReference contains enough information to let you
@@ -143,34 +161,71 @@ spec:
                 type: object
                 x-kubernetes-map-type: atomic
               similarityScore:
-                description: |-
-                  INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-                  Important: Run "make" to regenerate code after modifying this file
+                description: 'Deprecated: no longer written or read.'
                 type: string
               targetConfiguration:
+                description: 'Deprecated: no longer written or read.'
                 type: string
             type: object
           status:
-            description: MutationStatus defines the observed state of Mutation.
+            description: MutationStatus is the audit record of a remediation. Only
+              the operator writes it.
             properties:
               appliedAt:
                 format: date-time
                 type: string
+              attempts:
+                description: Attempts counts the changes applied for CurrentImage.
+                type: integer
               changedPaths:
                 items:
                   type: string
                 type: array
+              container:
+                description: Container is the container or init container with the
+                  failing image.
+                type: string
+              currentImage:
+                description: CurrentImage is the failing image, and the image a rollback
+                  restores.
+                type: string
+              failedImages:
+                description: FailedImages were applied, did not become healthy and
+                  are not retried.
+                items:
+                  type: string
+                type: array
+              findingReason:
+                description: FindingReason is the kubelet reason observed on a pod
+                  of the target.
+                type: string
+              manualOnly:
+                description: ManualOnly is set when the operator must not apply the
+                  proposal itself.
+                type: string
               message:
+                type: string
+              nextAttemptAt:
+                format: date-time
+                type: string
+              patchHash:
+                description: PatchHash identifies the exact proposed change, for approval.
                 type: string
               phase:
                 description: |-
-                  INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-                  Important: Run "make" to regenerate code after modifying this file
+                  Phase: 0 not started, 1 applying, 2 applied, 3 successful, 4 verifying,
+                  5 aborted, 6 proposed, 7 rolling back, 8 failed.
                 type: integer
               policyDecision:
+                type: string
+              proposalSource:
+                description: ProposalSource says where the proposed image comes from.
+                type: string
+              proposedImage:
                 type: string
             type: object
         type: object
     served: true
     storage: true
-    subresources: {}
+    subresources:
+      status: {}

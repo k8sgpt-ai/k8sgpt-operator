@@ -16,4 +16,4 @@ spec:
     spec:
       containers:
         - name: missing-image-container
-          image: nginxxx
+          image: nginx:1.27-alpin

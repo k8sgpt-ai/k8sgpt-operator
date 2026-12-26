@@ -48,7 +48,14 @@ spec:
   ai:                          # AI configuration (required)
     autoRemediation:           # Automatic remediation settings
       enabled: <boolean>        # Enable/disable auto-remediation
-      similarityRequirement: <percentage-string> # Textual similarity percentage (e.g., "90")
+      mode: <mode>              # Propose (default), Approve or Auto
+      allowedRepositories:      # Image repositories allowed besides the current one (optional)
+        - <repository-or-prefix/*>
+      registryLookup: <lookup>  # Disabled, Anonymous (default) or PullSecrets
+      maxAttempts: <integer>    # Changes tried per failing image (default 2)
+      cooldown: <duration>      # Time between changes to a target (default 10m)
+      verificationTimeout: <duration> # Time to become healthy before rollback (default 10m)
+      maxInFlight: <integer>    # Unverified changes allowed in the cluster (default 1)
       resources:                # Supported resource kinds to auto-remediate
         - Pod
         - Deployment

@@ -1,59 +1,44 @@
+// Package shared passes the connection of each K8sGPT server from the K8sGPT
+// controller to the mutation controller.
 package shared
 
 import (
 	"sync"
 
 	rpc "buf.build/gen/go/k8sgpt-ai/k8sgpt/grpc/go/schema/v1/schemav1grpc"
-	corev1alpha1 "github.com/k8sgpt-ai/k8sgpt-operator/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/types"
 )
+
+// QueryServer is the query endpoint of one K8sGPT resource.
+type QueryServer struct {
+	Client  rpc.ServerQueryServiceClient
+	Backend string
+}
 
 var (
-	serverQueryClient     *rpc.ServerQueryServiceClient
-	serverQueryClientLock sync.RWMutex
-	remoteBackend         string
-	remoteBackendLock     sync.RWMutex
-	k8sgptConfig          *corev1alpha1.K8sGPT
-	k8sgptConfigLock      sync.RWMutex
+	lock    sync.RWMutex
+	servers = map[types.NamespacedName]QueryServer{}
 )
 
-// SetServerQueryClient sets the shared ServerQueryClient.
-func SetServerQueryClient(client *rpc.ServerQueryServiceClient) {
-	serverQueryClientLock.Lock()
-	defer serverQueryClientLock.Unlock()
-	serverQueryClient = client
+// SetQueryServer registers the server of the K8sGPT resource key. Servers are
+// kept apart, so one resource never uses the AI backend of another.
+func SetQueryServer(key types.NamespacedName, server QueryServer) {
+	lock.Lock()
+	defer lock.Unlock()
+	servers[key] = server
 }
 
-// GetServerQueryClient gets the shared ServerQueryClient.
-func GetServerQueryClient() *rpc.ServerQueryServiceClient {
-	serverQueryClientLock.RLock()
-	defer serverQueryClientLock.RUnlock()
-	return serverQueryClient
+// GetQueryServer returns the server registered for key.
+func GetQueryServer(key types.NamespacedName) (QueryServer, bool) {
+	lock.RLock()
+	defer lock.RUnlock()
+	server, ok := servers[key]
+	return server, ok
 }
 
-// SetRemoteBackend sets the shared backend.
-func SetRemoteBackend(backend string) {
-	remoteBackendLock.Lock()
-	defer remoteBackendLock.Unlock()
-	remoteBackend = backend
-}
-
-// GetRemoteBackend gets the shared backend.
-func GetRemoteBackend() string {
-	remoteBackendLock.RLock()
-	defer remoteBackendLock.RUnlock()
-	return remoteBackend
-}
-
-// SetK8sGPTConfig sets the shared K8sGPT config.
-func SetK8sGPTConfig(config *corev1alpha1.K8sGPT) {
-	k8sgptConfigLock.Lock()
-	defer k8sgptConfigLock.Unlock()
-	k8sgptConfig = config
-}
-
-// GetK8sGPTConfig gets the shared K8sGPT config.
-func GetK8sGPTConfig() *corev1alpha1.K8sGPT {
-	k8sgptConfigLock.RLock()
-	defer k8sgptConfigLock.RUnlock()
-	return k8sgptConfig
+// DeleteQueryServer forgets the server of a deleted K8sGPT resource.
+func DeleteQueryServer(key types.NamespacedName) {
+	lock.Lock()
+	defer lock.Unlock()
+	delete(servers, key)
 }

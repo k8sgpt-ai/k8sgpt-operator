@@ -1,161 +1,197 @@
 //go:build e2e
 
+// Package e2e installs the chart on a Kind cluster and checks auto-remediation
+// with a real K8sGPT server, Deployment controller and public registry.
 package e2e
 
 import (
-	"context"
-	"net"
+	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
-
-	rpc "buf.build/gen/go/k8sgpt-ai/k8sgpt/grpc/go/schema/v1/schemav1grpc"
-	schemav1 "buf.build/gen/go/k8sgpt-ai/k8sgpt/protocolbuffers/go/schema/v1"
-	"github.com/go-logr/logr"
-	corev1alpha1 "github.com/k8sgpt-ai/k8sgpt-operator/api/v1alpha1"
-	mutationcontroller "github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/mutation"
-	"github.com/k8sgpt-ai/k8sgpt-operator/pkg/metrics"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/test/bufconn"
-	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	k8sruntime "k8s.io/apimachinery/pkg/runtime"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/yaml"
 )
 
-const clusterName = "k8sgpt-remediation-e2e"
+const (
+	clusterName   = "k8sgpt-remediation-e2e"
+	operatorImage = "k8sgpt-operator:e2e"
+	pause         = "registry.k8s.io/pause"
+)
 
-// TestBrokenDeploymentIsRemediatedOnKind is deliberately excluded from the
-// default test suite. It proves the actual Kubernetes Deployment controller
-// can recover from a bad image after the Mutation controller applies the
-// policy-gated LLM proposal.
-func TestBrokenDeploymentIsRemediatedOnKind(t *testing.T) {
-	logf.SetLogger(logr.Discard())
-	root := repositoryRoot(t)
-	run(t, root, "kind", "delete", "cluster", "--name", clusterName)
-	t.Cleanup(func() { run(t, root, "kind", "delete", "cluster", "--name", clusterName) })
-	run(t, root, "kind", "create", "cluster", "--name", clusterName, "--wait", "90s")
-	run(t, root, "kubectl", "apply", "-f", filepath.Join(root, "config", "crd", "bases"))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	scheme := k8sruntime.NewScheme()
-	must(t, clientgoscheme.AddToScheme(scheme))
-	must(t, corev1alpha1.AddToScheme(scheme))
-	config := ctrl.GetConfigOrDie()
-	c, err := client.New(config, client.Options{Scheme: scheme})
-	must(t, err)
-	must(t, c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "remediation-e2e"}}))
-	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "checkout", Namespace: "remediation-e2e"}, Spec: appsv1.DeploymentSpec{
-		Replicas: int32p(1), Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "checkout"}},
-		Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "checkout"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "example.invalid/checkout:missing"}}}},
-	}}
-	must(t, c.Create(ctx, deployment))
-	waitFor(t, ctx, func() bool {
-		return c.Get(ctx, client.ObjectKeyFromObject(deployment), deployment) == nil && deployment.Status.ObservedGeneration == deployment.Generation
-	})
-	waitFor(t, ctx, func() bool {
-		pods := &corev1.PodList{}
-		if c.List(ctx, pods, client.InNamespace(deployment.Namespace), client.MatchingLabels{"app": "checkout"}) != nil || len(pods.Items) != 1 {
-			return false
-		}
-		for _, status := range pods.Items[0].Status.ContainerStatuses {
-			if status.State.Waiting != nil && (status.State.Waiting.Reason == "ErrImagePull" || status.State.Waiting.Reason == "ImagePullBackOff") {
-				return true
-			}
-		}
-		return false
-	})
-	deployment.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}
-	origin := deploymentYAMLFromObject(t, deployment)
-	proposed := deployment.DeepCopy()
-	proposed.Spec.Template.Spec.Containers[0].Image = "registry.k8s.io/pause:3.10"
-	proposal := deploymentYAMLFromObject(t, proposed)
-	queryClient, closeQuery := queryClient(t, proposal)
-	defer closeQuery()
-	manager, err := ctrl.NewManager(config, ctrl.Options{Scheme: scheme})
-	must(t, err)
-	reconciler := &mutationcontroller.MutationReconciler{Client: manager.GetClient(), Scheme: scheme, ServerQueryClient: &queryClient, MetricsBuilder: metrics.InitializeMetrics()}
-	must(t, reconciler.SetupWithManager(manager))
-	go func() { _ = manager.Start(ctx) }()
-	result := &corev1alpha1.Result{ObjectMeta: metav1.ObjectMeta{Name: "checkout-image", Namespace: deployment.Namespace}, Spec: corev1alpha1.ResultSpec{Backend: "stub", Kind: "Deployment", Name: deployment.Namespace + "/" + deployment.Name, Details: "ImagePullBackOff", Error: []corev1alpha1.Failure{{Text: "ImagePullBackOff"}}, TargetRef: &corev1alpha1.ResultTargetReference{APIVersion: "apps/v1", Kind: "Deployment", Namespace: deployment.Namespace, Name: deployment.Name, UID: deployment.UID, ResourceVersion: deployment.ResourceVersion}}}
-	must(t, c.Create(ctx, result))
-	mutation := &corev1alpha1.Mutation{ObjectMeta: metav1.ObjectMeta{Name: "checkout-image-fix", Namespace: deployment.Namespace}, Spec: corev1alpha1.MutationSpec{ResourceGVK: "apps/v1", ResourceRef: corev1.ObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Namespace: deployment.Namespace, Name: deployment.Name, UID: deployment.UID, ResourceVersion: deployment.ResourceVersion}, ResultRef: corev1.ObjectReference{APIVersion: corev1alpha1.GroupVersion.String(), Kind: "Result", Namespace: result.Namespace, Name: result.Name}, OriginConfiguration: origin}, Status: corev1alpha1.MutationStatus{Phase: corev1alpha1.AutoRemediationPhaseNotStarted}}
-	must(t, c.Create(ctx, mutation))
-	waitFor(t, ctx, func() bool {
-		return c.Get(ctx, client.ObjectKeyFromObject(deployment), deployment) == nil && deployment.Spec.Template.Spec.Containers[0].Image == "registry.k8s.io/pause:3.10"
-	})
-	waitFor(t, ctx, func() bool {
-		return c.Get(ctx, client.ObjectKeyFromObject(deployment), deployment) == nil && deployment.Status.AvailableReplicas == 1
-	})
-	// A subsequent analyzer pass clears the finding only after the workload is
-	// healthy. The controller must then mark the mutation successful.
-	must(t, c.Delete(ctx, result))
-	waitFor(t, ctx, func() bool {
-		return c.Get(ctx, client.ObjectKeyFromObject(mutation), mutation) == nil && mutation.Status.Phase == corev1alpha1.AutoRemediationPhaseSuccessful
-	})
+type cluster struct {
+	*testing.T
+	root, kubeconfig string
 }
 
-func deploymentYAMLFromObject(t *testing.T, deployment *appsv1.Deployment) string {
-	data, err := yaml.Marshal(deployment)
-	must(t, err)
-	return string(data)
+func (c cluster) try(name string, args ...string) (string, error) {
+	command := exec.Command(name, args...)
+	command.Dir = c.root
+	// Never touch the kubeconfig of the person running the test.
+	command.Env = append(os.Environ(), "KUBECONFIG="+c.kubeconfig)
+	output, err := command.CombinedOutput()
+	return strings.TrimSpace(string(output)), err
 }
-func int32p(v int32) *int32 { return &v }
-func waitFor(t *testing.T, ctx context.Context, predicate func() bool) {
-	t.Helper()
-	for ctx.Err() == nil {
-		if predicate() {
+
+func (c cluster) run(name string, args ...string) string {
+	c.Helper()
+	output, err := c.try(name, args...)
+	if err != nil {
+		c.Fatalf("%s %s: %v\n%s", name, strings.Join(args, " "), err, output)
+	}
+	return output
+}
+
+func (c cluster) kubectl(args ...string) string {
+	c.Helper()
+	return c.run("kubectl", args...)
+}
+
+func (c cluster) eventually(what string, timeout time.Duration, check func() bool) {
+	c.Helper()
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(time.Second) {
+		if check() {
 			return
 		}
-		time.Sleep(time.Second)
 	}
-	t.Fatal(ctx.Err())
-}
-func must(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-func run(t *testing.T, dir, command string, arguments ...string) {
-	t.Helper()
-	output, err := exec.Command(command, arguments...).CombinedOutput()
-	if err != nil && !(command == "kind" && len(arguments) > 1 && arguments[0] == "delete") {
-		t.Fatalf("%s %v: %v\n%s", command, arguments, err, output)
-	}
-}
-func repositoryRoot(t *testing.T) string {
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("cannot find test source")
-	}
-	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	mutations, _ := c.try("kubectl", "get", "mutations", "-A", "-o", "yaml")
+	logs, _ := c.try("kubectl", "logs", "-n", "k8sgpt", "deploy/op-k8sgpt-operator-controller-manager", "-c", "manager", "--tail=60")
+	c.Fatalf("timed out waiting for %s\n%s\n%s", what, mutations, logs)
 }
 
-type queryService struct {
-	rpc.UnimplementedServerQueryServiceServer
-	response string
+// status returns a status field of the Mutation of a Deployment.
+func (c cluster) status(deployment, field string) string {
+	value, _ := c.try("kubectl", "get", "mutations", "-n", "k8sgpt", "-o",
+		fmt.Sprintf(`jsonpath={.items[?(@.spec.resource.name=="%s")].status.%s}`, deployment, field))
+	return value
 }
 
-func (s queryService) Query(context.Context, *schemav1.QueryRequest) (*schemav1.QueryResponse, error) {
-	return &schemav1.QueryResponse{Response: s.response}, nil
+func (c cluster) image(deployment string) string {
+	return c.kubectl("get", "deployment", "-n", "shop", deployment, "-o", "jsonpath={.spec.template.spec.containers[0].image}")
 }
-func queryClient(t *testing.T, response string) (rpc.ServerQueryServiceClient, func()) {
-	t.Helper()
-	listener := bufconn.Listen(1024 * 1024)
-	server := grpc.NewServer()
-	rpc.RegisterServerQueryServiceServer(server, queryService{response: response})
-	go func() { _ = server.Serve(listener) }()
-	connection, err := grpc.DialContext(context.Background(), "bufnet", grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	must(t, err)
-	return rpc.NewServerQueryServiceClient(connection), func() { _ = connection.Close(); server.Stop(); _ = listener.Close() }
+
+func (c cluster) deploy(name, image string, command ...string) {
+	c.Helper()
+	args := []string{"create", "deployment", name, "-n", "shop", "--image=" + image}
+	if len(command) > 0 {
+		args = append(append(args, "--"), command...)
+	}
+	c.kubectl(args...)
+}
+
+func TestAutoRemediationOnKind(t *testing.T) {
+	_, file, _, _ := runtime.Caller(0)
+	c := cluster{T: t, root: filepath.Join(filepath.Dir(file), "..", ".."), kubeconfig: filepath.Join(t.TempDir(), "kubeconfig")}
+	testdata := filepath.Join("test", "e2e", "testdata")
+
+	built := make(chan string, 1)
+	go func() {
+		output, err := c.try("docker", "build", "-t", operatorImage, ".")
+		if err == nil {
+			output = ""
+		}
+		built <- output
+	}()
+	_, _ = c.try("kind", "delete", "cluster", "--name", clusterName)
+	t.Cleanup(func() { _, _ = c.try("kind", "delete", "cluster", "--name", clusterName) })
+	c.run("kind", "create", "cluster", "--name", clusterName, "--wait", "90s")
+	if output := <-built; output != "" {
+		t.Fatalf("docker build: %s", output)
+	}
+	c.run("kind", "load", "docker-image", operatorImage, "--name", clusterName)
+
+	c.kubectl("create", "namespace", "shop")
+	c.kubectl("create", "namespace", "k8sgpt")
+	c.kubectl("apply", "-n", "k8sgpt", "-f", filepath.Join(testdata, "llm.yaml"), "-f", filepath.Join(testdata, "reviewer.yaml"))
+	c.run("helm", "install", "op", "chart/operator", "-n", "k8sgpt", "--wait", "--timeout", "3m",
+		"--set", "controllerManager.manager.image.repository=k8sgpt-operator", "--set", "controllerManager.manager.image.tag=e2e")
+
+	if logs := c.kubectl("logs", "-n", "k8sgpt", "deploy/op-k8sgpt-operator-controller-manager", "-c", "manager"); !strings.Contains(logs, "system:serviceaccount:k8sgpt:op-k8sgpt-operator-remediator") {
+		t.Error("the operator does not use the remediator identity")
+	}
+
+	// "upgrade" has a revision that serves; the others never worked.
+	c.deploy("upgrade", pause+":3.9")
+	c.kubectl("rollout", "status", "-n", "shop", "deployment/upgrade", "--timeout=90s")
+	c.kubectl("set", "image", "-n", "shop", "deployment/upgrade", "pause="+pause+":3.1O")
+	c.deploy("typo", pause+":3.1O")
+	c.deploy("hopeless", pause+":3.1O", "/does-not-exist")
+	c.deploy("crash", pause+":3.10", "/does-not-exist")
+	c.kubectl("wait", "-n", "k8sgpt", "pod/llm", "--for=condition=Ready", "--timeout=120s")
+	c.kubectl("apply", "-n", "k8sgpt", "-f", filepath.Join(testdata, "k8sgpt.yaml"))
+
+	for deployment, want := range map[string]string{"upgrade": pause + ":3.9", "typo": pause + ":3.10", "hopeless": pause + ":3.10"} {
+		c.eventually("a proposal for "+deployment, 4*time.Minute, func() bool { return c.status(deployment, "phase") == "6" })
+		if got := c.status(deployment, "proposedImage"); got != want {
+			t.Fatalf("%s: proposed %s, want %s", deployment, got, want)
+		}
+	}
+	if got := c.status("upgrade", "proposalSource"); got != "healthy-revision" {
+		t.Errorf("upgrade: proposal source = %s", got)
+	}
+	if got := c.status("crash", "phase"); got != "" {
+		t.Errorf("crash: a failure without an image problem has a Mutation in phase %s", got)
+	}
+
+	name := c.kubectl("get", "mutations", "-n", "k8sgpt", "-o", `jsonpath={.items[?(@.spec.resource.name=="typo")].metadata.name}`)
+	t.Run("only the operator writes Mutations", func(t *testing.T) {
+		as := []string{"--as=reviewer", "-n", "k8sgpt"}
+		// The reviewer has every permission, so only the policy can refuse.
+		refused := func(message string, args ...string) {
+			t.Helper()
+			output, err := c.try("kubectl", append(args, as...)...)
+			if err == nil || !strings.Contains(output, message) {
+				t.Errorf("%v: err = %v, output = %s, want %q", args, err, output, message)
+			}
+		}
+		patch := []string{"patch", "mutation", name, "--type=merge", "-p"}
+		refused("Only spec.approvedPatchHash", append(patch[:5:5], `{"spec":{"resource":{"name":"upgrade"}}}`)...)
+		refused("cannot be changed", append(patch[:5:5], `{"metadata":{"ownerReferences":[{"apiVersion":"v1","kind":"ConfigMap","name":"x","uid":"x"}]}}`)...)
+		refused("can change the status", append(patch[:5:5], `{"status":{"proposedImage":"docker.io/evil/backdoor:latest"}}`, "--subresource=status")...)
+		forged := filepath.Join(t.TempDir(), "mutation.yaml")
+		if err := os.WriteFile(forged, []byte("apiVersion: core.k8sgpt.ai/v1alpha1\nkind: Mutation\nmetadata: {name: forged}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		refused("can create Mutations", "create", "-f", forged)
+	})
+	t.Run("identities are narrow", func(t *testing.T) {
+		for _, tc := range []struct{ account, verb, resource, want string }{
+			{"controller-manager", "patch", "daemonsets", "no"},
+			{"controller-manager", "delete", "pods", "no"},
+			{"controller-manager", "create", "secrets", "no"},
+			{"remediator", "patch", "deployments", "yes"},
+			{"remediator", "delete", "deployments", "no"},
+			{"remediator", "get", "secrets", "no"},
+		} {
+			got, _ := c.try("kubectl", "auth", "can-i", tc.verb, tc.resource, "-n", "shop", "--as=system:serviceaccount:k8sgpt:op-k8sgpt-operator-"+tc.account)
+			if !strings.HasSuffix(got, tc.want) {
+				t.Errorf("%s can %s %s: %s, want %s", tc.account, tc.verb, tc.resource, got, tc.want)
+			}
+		}
+	})
+
+	// Approve exactly one proposal.
+	c.kubectl("patch", "mutation", name, "-n", "k8sgpt", "--as=reviewer", "--type=merge", "-p", fmt.Sprintf(`{"spec":{"approvedPatchHash":"%s"}}`, c.status("typo", "patchHash")))
+	c.eventually("the approved change to succeed", 2*time.Minute, func() bool { return c.status("typo", "phase") == "3" })
+	if got := c.image("typo"); got != pause+":3.10" {
+		t.Errorf("typo: image = %s", got)
+	}
+	if got := c.image("upgrade"); got != pause+":3.1O" {
+		t.Errorf("upgrade: changed to %s without approval", got)
+	}
+	if manager := c.kubectl("get", "deployment", "typo", "-n", "shop", "--show-managed-fields", "-o", "jsonpath={.metadata.managedFields[*].manager}"); !strings.Contains(manager, "k8sgpt-remediator") {
+		t.Errorf("field managers = %s", manager)
+	}
+
+	c.kubectl("patch", "k8sgpt", "k8sgpt", "-n", "k8sgpt", "--type=merge", "-p", `{"spec":{"ai":{"autoRemediation":{"mode":"Auto"}}}}`)
+	c.eventually("the unattended change to succeed", 4*time.Minute, func() bool { return c.status("upgrade", "phase") == "3" })
+	c.eventually("the unhealthy change to be rolled back", 4*time.Minute, func() bool { return c.status("hopeless", "phase") == "8" })
+	if got := c.image("upgrade"); got != pause+":3.9" {
+		t.Errorf("upgrade: image = %s", got)
+	}
+	if got := c.image("hopeless"); got != pause+":3.1O" {
+		t.Errorf("hopeless: image = %s, want the original", got)
+	}
 }

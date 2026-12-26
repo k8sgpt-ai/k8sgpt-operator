@@ -44,7 +44,14 @@ const (
 	AutoRemediationPhaseCompleted
 	AutoRemediationPhaseSuccessful
 	AutoRemediationPending
-	AutoRemediationAborted = 5
+	// AutoRemediationAborted means the operator declined to propose a change.
+	AutoRemediationAborted
+	// AutoRemediationPhaseProposed means a change is recorded but not applied.
+	AutoRemediationPhaseProposed
+	// AutoRemediationPhaseRollingBack means a change is being reverted.
+	AutoRemediationPhaseRollingBack
+	// AutoRemediationPhaseFailed means every allowed attempt was rolled back.
+	AutoRemediationPhaseFailed
 )
 
 type AutoRemediationStatus struct {

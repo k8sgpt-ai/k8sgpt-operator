@@ -21,37 +21,63 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
-
-// MutationSpec defines the desired state of Mutation.
+// MutationSpec identifies the object to remediate. It never carries the change
+// itself: the operator derives that from live cluster state, so writing a
+// Mutation cannot smuggle a change past the policy.
 type MutationSpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-	SimilarityScore     string                 `json:"similarityScore,omitempty"`
-	ResourceGVK         string                 `json:"resourceGVK,omitempty"`
-	ResourceRef         corev1.ObjectReference `json:"resource,omitempty"`
-	ResultRef           corev1.ObjectReference `json:"result,omitempty"`
-	OriginConfiguration string                 `json:"originConfiguration,omitempty"`
-	TargetConfiguration string                 `json:"targetConfiguration,omitempty"`
+	// ResourceGVK is the group/version of the target.
+	ResourceGVK string                 `json:"resourceGVK,omitempty"`
+	ResourceRef corev1.ObjectReference `json:"resource,omitempty"`
+	ResultRef   corev1.ObjectReference `json:"result,omitempty"`
+	// ApprovedPatchHash approves one exact change in Approve mode. Copy it from
+	// status.patchHash; any other proposal needs a new approval.
+	ApprovedPatchHash string `json:"approvedPatchHash,omitempty"`
+
+	// Deprecated: no longer written or read.
+	SimilarityScore string `json:"similarityScore,omitempty"`
+	// Deprecated: no longer written or read. Full manifests can contain secrets.
+	OriginConfiguration string `json:"originConfiguration,omitempty"`
+	// Deprecated: no longer written or read.
+	TargetConfiguration string `json:"targetConfiguration,omitempty"`
 }
 
-// MutationStatus defines the observed state of Mutation.
+// MutationStatus is the audit record of a remediation. Only the operator writes it.
 type MutationStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
+	// Phase: 0 not started, 1 applying, 2 applied, 3 successful, 4 verifying,
+	// 5 aborted, 6 proposed, 7 rolling back, 8 failed.
 	Phase          AutoRemediationPhase `json:"phase,omitempty"`
 	Message        string               `json:"message,omitempty"`
 	PolicyDecision string               `json:"policyDecision,omitempty"`
 	ChangedPaths   []string             `json:"changedPaths,omitempty"`
 	AppliedAt      *metav1.Time         `json:"appliedAt,omitempty"`
+
+	// Container is the container or init container with the failing image.
+	Container string `json:"container,omitempty"`
+	// FindingReason is the kubelet reason observed on a pod of the target.
+	FindingReason string `json:"findingReason,omitempty"`
+	// CurrentImage is the failing image, and the image a rollback restores.
+	CurrentImage  string `json:"currentImage,omitempty"`
+	ProposedImage string `json:"proposedImage,omitempty"`
+	// ProposalSource says where the proposed image comes from.
+	ProposalSource string `json:"proposalSource,omitempty"`
+	// PatchHash identifies the exact proposed change, for approval.
+	PatchHash string `json:"patchHash,omitempty"`
+	// ManualOnly is set when the operator must not apply the proposal itself.
+	ManualOnly string `json:"manualOnly,omitempty"`
+	// Attempts counts the changes applied for CurrentImage.
+	Attempts int `json:"attempts,omitempty"`
+	// FailedImages were applied, did not become healthy and are not retried.
+	FailedImages  []string     `json:"failedImages,omitempty"`
+	NextAttemptAt *metav1.Time `json:"nextAttemptAt,omitempty"`
 }
 
 // +kubebuilder:object:root=true
-
-// Display in wide format the autoremediationphase status and similarity score
+// +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Kind",type="string",JSONPath=".spec.resource.kind"
+// +kubebuilder:printcolumn:name="Target",type="string",JSONPath=".spec.resource.name"
+// +kubebuilder:printcolumn:name="Proposed Image",type="string",JSONPath=".status.proposedImage"
 // +kubebuilder:printcolumn:name="State",type="string",JSONPath=".status.message",description="Updates of the autoremediation phase"
-// +kubebuilder:printcolumn:name="Similarity Score",type="string",JSONPath=".spec.similarityScore",description="The similarity score of the autoremediation"
+// +kubebuilder:printcolumn:name="Patch Hash",type="string",JSONPath=".status.patchHash",priority=1
 // Mutation is the Schema for the mutations API.
 type Mutation struct {
 	metav1.TypeMeta   `json:",inline"`

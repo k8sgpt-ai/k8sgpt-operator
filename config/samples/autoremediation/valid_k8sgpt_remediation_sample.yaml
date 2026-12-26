@@ -6,7 +6,7 @@ spec:
   ai:
     autoRemediation:
       enabled: true
-      similarityRequirement: "90"
+      mode: Propose # or Approve, Auto
       resources:
         - Pod
         - Deployment
