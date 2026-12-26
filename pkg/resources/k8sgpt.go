@@ -367,6 +367,15 @@ func buildK8sGPTArgs(config v1alpha1.K8sGPT) []string {
 	return args
 }
 
+// ImageTag returns the tag of the K8sGPT image the operator deploys:
+// spec.version, or "latest" when spec.version is not set.
+func ImageTag(config v1alpha1.K8sGPT) string {
+	if config.Spec.Version == "" {
+		return "latest"
+	}
+	return config.Spec.Version
+}
+
 // GetDeployment Create deployment with the latest K8sGPT image
 //
 // secretReader is used for every Secret lookup. Callers should pass the
@@ -379,11 +388,7 @@ func GetDeployment(config v1alpha1.K8sGPT, outOfClusterMode bool, secretReader c
 	serviceAccountName string) (*appsv1.Deployment, error) {
 
 	// Create deployment
-	version := config.Spec.Version
-	if version == "" {
-		version = "latest"
-	}
-	image := config.Spec.Repository + ":" + version
+	image := config.Spec.Repository + ":" + ImageTag(config)
 	backend := v1alpha1.EffectiveBackend(config.Spec.AI.Backend)
 	baseURL := v1alpha1.EffectiveBaseURL(*config.Spec.AI)
 	replicas := int32(1)

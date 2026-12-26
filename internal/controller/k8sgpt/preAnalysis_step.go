@@ -21,6 +21,7 @@ import (
 	corev1alpha1 "github.com/k8sgpt-ai/k8sgpt-operator/api/v1alpha1"
 	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/types"
 	Kclient "github.com/k8sgpt-ai/k8sgpt-operator/pkg/client"
+	"github.com/k8sgpt-ai/k8sgpt-operator/pkg/resources"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
@@ -38,10 +39,11 @@ func (step *PreAnalysisStep) execute(instance *K8sGPTInstance) (ctrl.Result, err
 
 		imageURI := deployment.Spec.Template.Spec.Containers[0].Image
 		imageRepository, imageVersion := step.parseImageURI(imageURI)
+		imageTag := resources.ImageTag(*instance.K8sgptConfig)
 
 		// Update deployment image if change
-		if imageRepository != instance.K8sgptConfig.Spec.Repository || imageVersion != instance.K8sgptConfig.Spec.Version {
-			return step.updateDeploymentImage(instance)
+		if imageRepository != instance.K8sgptConfig.Spec.Repository || imageVersion != imageTag {
+			return step.updateDeploymentImage(instance, imageTag)
 		}
 
 	}
@@ -111,11 +113,11 @@ func (step *PreAnalysisStep) addIntegrations(instance *K8sGPTInstance) error {
 	return nil
 }
 
-func (step *PreAnalysisStep) updateDeploymentImage(instance *K8sGPTInstance) (ctrl.Result, error) {
+func (step *PreAnalysisStep) updateDeploymentImage(instance *K8sGPTInstance, imageTag string) (ctrl.Result, error) {
 	instance.k8sgptDeployment.Spec.Template.Spec.Containers[0].Image = fmt.Sprintf(
 		"%s:%s",
 		instance.K8sgptConfig.Spec.Repository,
-		instance.K8sgptConfig.Spec.Version,
+		imageTag,
 	)
 	err := instance.R.Update(instance.Ctx, instance.k8sgptDeployment)
 	if err != nil {
