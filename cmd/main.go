@@ -105,6 +105,7 @@ func remediationExecutor(mgr ctrl.Manager, serviceAccount string) (client.Client
 	if err != nil {
 		return nil, err
 	}
+	setupLog.Info("changing auto-remediation targets with a separate identity", "user", user)
 	config := rest.CopyConfig(mgr.GetConfig())
 	config.Impersonate = rest.ImpersonationConfig{UserName: user}
 	return client.New(config, client.Options{Scheme: mgr.GetScheme(), Mapper: mgr.GetRESTMapper()})
@@ -136,8 +137,9 @@ func main() {
 			"Note: a K8sGPT resource in a namespace outside this list still reconciles "+
 			"(Secret reads go through the uncached API reader), but Secret rotations in it "+
 			"are not detected via watch.")
-	flag.StringVar(&remediationIdentity, "remediation-service-account", "",
+	flag.StringVar(&remediationIdentity, "remediation-service-account", os.Getenv("OPERATOR_REMEDIATION_SERVICE_ACCOUNT"),
 		"ServiceAccount, as namespace/name, that the operator impersonates to change auto-remediation targets. "+
+			"Defaults to OPERATOR_REMEDIATION_SERVICE_ACCOUNT. "+
 			"When unset, the operator uses its own identity, which by default may only change Deployments.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+

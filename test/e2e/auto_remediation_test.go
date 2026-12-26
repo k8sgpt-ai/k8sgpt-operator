@@ -108,6 +108,10 @@ func TestAutoRemediationOnKind(t *testing.T) {
 	c.run("helm", "install", "op", "chart/operator", "-n", "k8sgpt", "--wait", "--timeout", "3m",
 		"--set", "controllerManager.manager.image.repository=k8sgpt-operator", "--set", "controllerManager.manager.image.tag=e2e")
 
+	if logs := c.kubectl("logs", "-n", "k8sgpt", "deploy/op-k8sgpt-operator-controller-manager", "-c", "manager"); !strings.Contains(logs, "system:serviceaccount:k8sgpt:op-k8sgpt-operator-remediator") {
+		t.Error("the operator does not use the remediator identity")
+	}
+
 	// "upgrade" has a revision that serves; the others never worked.
 	c.deploy("upgrade", pause+":3.9")
 	c.kubectl("rollout", "status", "-n", "shop", "deployment/upgrade", "--timeout=90s")
