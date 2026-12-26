@@ -222,7 +222,9 @@ func (step *AnalysisStep) processRawResults(rawResults map[string]corev1alpha1.R
 
 	numberOfResultsByType := instance.R.MetricsBuilder.GetGaugeVec("k8sgpt_number_of_results_by_type")
 	if numberOfResultsByType != nil {
-		numberOfResultsByType.Reset()
+		// Drop only the previous series of this K8sGPT; the loop below adds them
+		// again for the results it still has. Other K8sGPTs keep their series.
+		numberOfResultsByType.DeletePartialMatch(prometheus.Labels{"k8sgpt": instance.K8sgptConfig.Name})
 	}
 	for _, result := range rawResults {
 		result, err := resources.CreateOrUpdateResult(instance.Ctx, instance.R.Client, result)
