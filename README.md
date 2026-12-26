@@ -16,7 +16,7 @@
 >
 > The model never supplies an image. The operator returns to the last healthy revision, or lets the model choose between references that exist in the same repository. Each change is checked, verified and rolled back if the workload does not become healthy.
 >
-> Read [Auto Remediation](./AUTO_REMEDIATION.md) before you enable it, and its [upgrade notes](./AUTO_REMEDIATION.md#upgrade) if you used it before.
+> Read [Auto Remediation](./docs/auto-remediation.md) before you enable it, and its [upgrade notes](./docs/auto-remediation.md#upgrade) if you used it before.
 
 This Operator is designed to enable [K8sGPT](https://github.com/k8sgpt-ai/k8sgpt/) within a Kubernetes cluster.
 It will allow you to create a custom resource that defines the behaviour and scope of a managed K8sGPT workload. Analysis and outputs will also be configurable to enable integration into existing workflows.
@@ -40,7 +40,7 @@ kubectl apply -n k8sgpt-operator-system \
   -f config/samples/autoremediation/valid_k8sgpt_remediation_sample.yaml
 ```
 
-For provider-specific manifests, see the [sample configurations](./config/samples/). Read [Auto Remediation](./AUTO_REMEDIATION.md) for the modes, supported workload types, permissions and limits before enabling it.
+For provider-specific manifests, see the [sample configurations](./config/samples/). Read [Auto Remediation](./docs/auto-remediation.md) for the modes, supported workload types, permissions and limits before enabling it.
 
 ## Run the example
 
