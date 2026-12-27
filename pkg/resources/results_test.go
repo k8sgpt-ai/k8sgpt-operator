@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -59,6 +60,28 @@ func TestMapResultsKeepsDifferentKindsWithSameResourceName(t *testing.T) {
 	}
 	require.ElementsMatch(t, []string{"Deployment", "Service"}, kinds)
 	require.NotEqual(t, names[0], names[1])
+}
+
+func TestMapResultsReturnsValidObjectNames(t *testing.T) {
+	config := v1alpha1.K8sGPT{ObjectMeta: metav1.ObjectMeta{Name: "k8sgpt", Namespace: "k8sgpt"}, Spec: v1alpha1.K8sGPTSpec{AI: &v1alpha1.AISpec{}}}
+	want := map[string]v1alpha1.ResultSpec{
+		"pod-shopweb0":                              {Kind: "Pod", Name: "shop/web-0"},
+		"security-pod-shopweb0":                     {Kind: "Security/Pod", Name: "shop/web-0"},
+		"storage-persistentvolume-x":                {Kind: "Storage/PersistentVolume", Name: "x"},
+		"security-rolebinding-shopsystem-app-admin": {Kind: "Security/RoleBinding", Name: "shop/system:App:admin"},
+	}
+	var specs []v1alpha1.ResultSpec
+	for _, spec := range want {
+		specs = append(specs, spec)
+	}
+
+	results, err := MapResults(integrations.Integrations{}, specs, config)
+	require.NoError(t, err)
+	require.Len(t, results, len(want))
+	for name := range want {
+		require.Contains(t, results, name)
+		require.Empty(t, validation.IsDNS1123Subdomain(name))
+	}
 }
 
 func TestMapResultsWithoutBackstageOptions(t *testing.T) {
