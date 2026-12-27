@@ -23,6 +23,7 @@ import (
 	rpc "buf.build/gen/go/k8sgpt-ai/k8sgpt/grpc/go/schema/v1/schemav1grpc"
 	"github.com/k8sgpt-ai/k8sgpt-operator/api/v1alpha1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -43,8 +44,11 @@ func (c *Client) GetServerQueryServiceClient() rpc.ServerQueryServiceClient {
 }
 
 func NewClient(address string) (*Client, error) {
-	// Connect to the K8sGPT server and create a new client
-	conn, err := grpc.Dial(address, grpc.WithInsecure())
+	// Connect to the K8sGPT server and create a new client.
+	// The connection is reused. When the node of the pod is lost, nothing closes it, and without
+	// keepalive the next analysis hangs for about 16 minutes. The server allows one ping in 5 minutes.
+	conn, err := grpc.Dial(address, grpc.WithInsecure(),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 5 * time.Minute, Timeout: 20 * time.Second}))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create context: %v", err)
 	}
