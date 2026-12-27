@@ -3,7 +3,7 @@ kind: Service
 metadata:
   name: {{ include "chart.fullname" . | trunc 20}}-controller-manager-metrics-service
   labels:
-    {{- if .Values.controllerManager.kubeRbacProxy.enabled }}
+    {{- if dig "enabled" true .Values.controllerManager.kubeRbacProxy }}
     app.kubernetes.io/component: kube-rbac-proxy
     {{- else }}
     app.kubernetes.io/component: metrics
@@ -18,7 +18,7 @@ spec:
     control-plane: controller-manager
   {{- include "chart.selectorLabels" . | nindent 4 }}
   ports:
-  {{- if .Values.controllerManager.kubeRbacProxy.enabled }}
+  {{- if dig "enabled" true .Values.controllerManager.kubeRbacProxy }}
   {{- .Values.metricsService.ports | toYaml | nindent 2 }}
   {{- else }}
   - name: http

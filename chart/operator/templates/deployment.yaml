@@ -59,7 +59,7 @@ spec:
                 values:
                 - linux
       containers:
-      {{- if .Values.controllerManager.kubeRbacProxy.enabled }}
+      {{- if dig "enabled" true .Values.controllerManager.kubeRbacProxy }}
       - args:
         - --secure-listen-address=0.0.0.0:8443
         - --upstream=http://127.0.0.1:8080/
@@ -82,7 +82,7 @@ spec:
       {{- end }}
       - args:
         - --health-probe-bind-address=:8081
-      {{- if .Values.controllerManager.kubeRbacProxy.enabled }}
+      {{- if dig "enabled" true .Values.controllerManager.kubeRbacProxy }}
         - --metrics-bind-address=127.0.0.1:8080
       {{- else }}
         - --metrics-bind-address=:8080
@@ -91,7 +91,7 @@ spec:
       {{- if .Values.controllerManager.manager.enableResultLogging }}
         - --enable-result-logging
       {{- end }}
-      {{- with .Values.secretCache.namespaces }}
+      {{- with (.Values.secretCache).namespaces }}
         - --secret-cache-namespaces={{ join "," . }}
       {{- end }}
         command:
@@ -122,7 +122,7 @@ spec:
           }}
         securityContext: {{- toYaml .Values.controllerManager.manager.containerSecurityContext
           | nindent 10 }}
-      {{- if not .Values.controllerManager.kubeRbacProxy.enabled }}
+      {{- if not (dig "enabled" true .Values.controllerManager.kubeRbacProxy) }}
         ports:
         - containerPort: 8080
           name: metrics
