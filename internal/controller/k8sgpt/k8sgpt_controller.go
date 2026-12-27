@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -256,6 +257,8 @@ func (r *K8sGPTReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.findK8sGPTsForSecret),
+			// Keep only the metadata in memory: every Secret of the cluster is watched.
+			builder.OnlyMetadata,
 		).
 		Complete(r)
 
@@ -265,16 +268,14 @@ func (r *K8sGPTReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // findK8sGPTsForSecret maps a Secret to the K8sGPT resources that reference it.
 // This enables the controller to reconcile K8sGPT resources when their AI Secret changes.
 func (r *K8sGPTReconciler) findK8sGPTsForSecret(ctx context.Context, obj client.Object) []reconcile.Request {
-	secret := obj.(*corev1.Secret)
-
 	// Find all K8sGPT resources that reference this Secret
 	var k8sgptList corev1alpha1.K8sGPTList
 	if err := r.List(ctx, &k8sgptList,
-		client.InNamespace(secret.Namespace),
-		client.MatchingFields{aiSecretIndexField: secret.Name},
+		client.InNamespace(obj.GetNamespace()),
+		client.MatchingFields{aiSecretIndexField: obj.GetName()},
 	); err != nil {
 		k8sgptControllerLog.Error(err, "failed to list K8sGPT resources for Secret",
-			"secret", secret.Name, "namespace", secret.Namespace)
+			"secret", obj.GetName(), "namespace", obj.GetNamespace())
 		return nil
 	}
 
@@ -288,7 +289,7 @@ func (r *K8sGPTReconciler) findK8sGPTsForSecret(ctx context.Context, obj client.
 			},
 		}
 		k8sgptControllerLog.Info("enqueuing K8sGPT reconciliation due to Secret change",
-			"k8sgpt", k8sgpt.Name, "secret", secret.Name, "namespace", secret.Namespace)
+			"k8sgpt", k8sgpt.Name, "secret", obj.GetName(), "namespace", obj.GetNamespace())
 	}
 
 	return requests
