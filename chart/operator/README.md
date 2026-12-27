@@ -5,6 +5,22 @@ K8sgpt-operator
 Automatic SRE Superpowers within your Kubernetes cluster
 
 
+## Upgrading from chart 0.2.25 or older
+
+Up to chart 0.2.25 the CRDs were part of the Helm release. An upgrade would delete them, and with them all `K8sGPT`, `Result` and `Mutation` resources, so the chart refuses it until the CRDs have this annotation:
+
+```sh
+kubectl annotate crd k8sgpts.core.k8sgpt.ai results.core.k8sgpt.ai mutations.core.k8sgpt.ai helm.sh/resource-policy=keep
+```
+
+`helm template` and a client-side dry run can't read the cluster, so they don't show this error. If you deploy the rendered chart, run the command before the upgrade.
+
+Helm does not update CRDs in an upgrade. Apply the new ones before it:
+
+```sh
+helm show crds k8sgpt/k8sgpt-operator | kubectl apply --server-side --force-conflicts -f -
+```
+
 ## Configuration
 
 The following table lists the configurable parameters of the K8sgpt-operator chart and their default values.
