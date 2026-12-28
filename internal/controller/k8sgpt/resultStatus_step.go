@@ -106,7 +106,7 @@ func (step *ResultStatusStep) processLatestResults(instance *K8sGPTInstance, sin
 				if err := sinkType.Emit(res.Spec); err != nil {
 					return err
 				}
-				res.Status.Webhook = instance.K8sgptConfig.Spec.Sink.Endpoint
+				res.Status.Webhook = statusWebhook(instance.K8sgptConfig.Spec.Sink)
 			}
 		} else {
 			// Remove the Webhook status from results
@@ -118,4 +118,16 @@ func (step *ResultStatusStep) processLatestResults(instance *K8sGPTInstance, sin
 	}
 
 	return nil
+}
+
+// statusWebhook returns the value stored in a Result's status.webhook after the
+// Result was sent. The value must not be empty: an empty status.webhook means
+// "not sent yet", and the Result would be sent again on every reconcile. A
+// webhook URL read from a Secret is not copied into the status; the Secret is
+// named instead.
+func statusWebhook(sink *corev1alpha1.WebhookRef) string {
+	if sink.Endpoint == "" && sink.Secret != nil {
+		return "secret/" + sink.Secret.Name
+	}
+	return sink.Endpoint
 }
