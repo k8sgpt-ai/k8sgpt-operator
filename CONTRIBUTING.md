@@ -11,7 +11,7 @@ There will be times when your feature work will require a CRD update, after chan
 GO API struct you can simply run `make manifests` and `make install` to generate the new CRDs and deploy them
 to you cluster.
 
-Note: At the moment, you have to place the updated CRDs manually to the HELM chart's [CRD templates](https://github.com/k8sgpt-ai/k8sgpt-operator/blob/main/chart/operator/templates/k8sgpt-crd.yaml)
+Note: At the moment, you have to copy the updated CRDs manually to the Helm chart's [`crds` directory](https://github.com/k8sgpt-ai/k8sgpt-operator/tree/main/chart/operator/crds)
 ## Running in Local Mode
 In order to run your operator locally(without the need of Helm charts) you have to specify an env variable `LOCAL_MODE`, apply a K8sGPT [CR](https://github.com/k8sgpt-ai/k8sgpt-operator?tab=readme-ov-file#run-the-example) and port forward K8sGPT's service.
 E.g 
