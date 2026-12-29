@@ -286,3 +286,65 @@ func TestProcessRawResultsCreatesOneResultForEveryFilterKind(t *testing.T) {
 	}
 	require.ElementsMatch(t, config.Spec.Filters, kinds)
 }
+
+// Every K8sGPT rebuilds its own k8sgpt_number_of_results_by_type series on each
+// analysis. The analysis of one K8sGPT must not drop the series of another.
+func TestProcessRawResultsKeepsResultsByTypeOfOtherK8sGPTs(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1alpha1.AddToScheme(scheme))
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	metricsBuilder := metricspkg.NewMetricBuilder().AddMetric(metricspkg.MetricConfig{
+		Name:   "k8sgpt_number_of_results_by_type",
+		Labels: []string{"object_namespace", "kind", "name", "k8sgpt"},
+		Type:   metricspkg.Gauge,
+	})
+	gauge := metricsBuilder.GetGaugeVec("k8sgpt_number_of_results_by_type")
+	step := &AnalysisStep{logger: ctrl.Log.WithName("test-analysis-step")}
+
+	analyze := func(name string, results ...corev1alpha1.ResultSpec) {
+		config := &corev1alpha1.K8sGPT{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: name},
+			Spec:       corev1alpha1.K8sGPTSpec{AI: &corev1alpha1.AISpec{Backend: "openai"}},
+		}
+		rawResults, err := resources.MapResults(integrations.Integrations{}, results, *config)
+		require.NoError(t, err)
+		require.NoError(t, step.processRawResults(rawResults, &K8sGPTInstance{
+			R:            &K8sGPTReconciler{Client: k8sClient, MetricsBuilder: metricsBuilder},
+			Ctx:          ctx,
+			K8sgptConfig: config,
+			logger:       ctrl.Log.WithName("test-process-raw-results"),
+		}))
+	}
+
+	// series returns the gauge values keyed by "k8sgpt kind name".
+	series := func() map[string]float64 {
+		ch := make(chan prometheus.Metric, 10)
+		gauge.Collect(ch)
+		close(ch)
+		values := map[string]float64{}
+		for m := range ch {
+			var out dto.Metric
+			require.NoError(t, m.Write(&out))
+			labels := map[string]string{}
+			for _, l := range out.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			values[labels["k8sgpt"]+" "+labels["kind"]+" "+labels["name"]] = out.GetGauge().GetValue()
+		}
+		return values
+	}
+
+	analyze("team-a", corev1alpha1.ResultSpec{Kind: "Pod", Name: "shop/checkout"})
+	analyze("team-b", corev1alpha1.ResultSpec{Kind: "Service", Name: "billing/api"})
+	require.Equal(t, map[string]float64{
+		"team-a Pod shop/checkout":   1,
+		"team-b Service billing/api": 1,
+	}, series())
+
+	// The next analysis of team-a finds nothing: only its own series goes away.
+	analyze("team-a")
+	require.Equal(t, map[string]float64{
+		"team-b Service billing/api": 1,
+	}, series())
+}
