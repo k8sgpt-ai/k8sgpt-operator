@@ -13,6 +13,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -91,6 +92,7 @@ func newSchemeAndClient(t *testing.T) (client.Client, *runtime.Scheme) {
 	require.NoError(t, appsv1.AddToScheme(scheme))
 	require.NoError(t, v1.AddToScheme(scheme))
 	require.NoError(t, rbacv1.AddToScheme(scheme))
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
 	c := fake.NewClientBuilder().WithScheme(scheme).Build()
 	return c, scheme
 }
@@ -215,6 +217,58 @@ func Test_Sync_Destroy_DynamicRBACDisabled(t *testing.T) {
 	dep := &appsv1.Deployment{}
 	err := fakeClient.Get(ctx, client.ObjectKey{Name: config.Name, Namespace: "test-ns"}, dep)
 	assert.Error(t, err, "Deployment should be deleted after DestroyOp")
+}
+
+// The ServiceAccount, the ClusterRole and the ClusterRoleBinding are shared by all K8sGPTs in a
+// namespace. They stay until the last one is deleted, and the garbage collector must not remove the
+// ServiceAccount together with the K8sGPT that created it.
+func Test_Sync_Destroy_KeepsRBACWhileAnotherK8sGPTUsesIt(t *testing.T) {
+	os.Unsetenv(dynamicRBACEnvVar) // unset → defaults to true
+
+	fakeClient, _ := newSchemeAndClient(t)
+	ctx := context.Background()
+	newK8sGPT := func(name, namespace string) v1alpha1.K8sGPT {
+		config := newTestConfig(namespace)
+		config.Name = name
+		config.UID = types.UID(name + "-uid")
+		require.NoError(t, fakeClient.Create(ctx, config.DeepCopy()))
+		require.NoError(t, Sync(ctx, fakeClient, nil, config, SyncOp))
+		return config
+	}
+	destroy := func(config v1alpha1.K8sGPT) {
+		require.NoError(t, Sync(ctx, fakeClient, nil, config, DestroyOp))
+		require.NoError(t, fakeClient.Delete(ctx, config.DeepCopy()))
+	}
+	exists := func(obj client.Object, name, namespace string) bool {
+		err := fakeClient.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, obj)
+		require.NoError(t, client.IgnoreNotFound(err))
+		return err == nil
+	}
+
+	first := newK8sGPT("first", "test-ns")
+	second := newK8sGPT("second", "test-ns")
+	newK8sGPT("elsewhere", "other-ns")
+
+	sa := &v1.ServiceAccount{}
+	require.True(t, exists(sa, "k8sgpt-test-ns", "test-ns"))
+	require.Len(t, sa.OwnerReferences, 1)
+	require.Equal(t, first.UID, sa.OwnerReferences[0].UID)
+
+	destroy(first)
+	assert.False(t, exists(&appsv1.Deployment{}, "first", "test-ns"))
+	assert.True(t, exists(&appsv1.Deployment{}, "second", "test-ns"))
+	sa = &v1.ServiceAccount{}
+	require.True(t, exists(sa, "k8sgpt-test-ns", "test-ns"), "second still uses the ServiceAccount")
+	assert.Empty(t, sa.OwnerReferences, "the garbage collector would delete the ServiceAccount with its owner")
+	assert.True(t, exists(&rbacv1.ClusterRole{}, "k8sgpt-test-ns-clusterrole", ""))
+	assert.True(t, exists(&rbacv1.ClusterRoleBinding{}, "k8sgpt-test-ns-clusterrole-binding", ""))
+
+	// A K8sGPT in another namespace has its own ServiceAccount and does not keep this one.
+	destroy(second)
+	assert.False(t, exists(&v1.ServiceAccount{}, "k8sgpt-test-ns", "test-ns"))
+	assert.False(t, exists(&rbacv1.ClusterRole{}, "k8sgpt-test-ns-clusterrole", ""))
+	assert.False(t, exists(&rbacv1.ClusterRoleBinding{}, "k8sgpt-test-ns-clusterrole-binding", ""))
+	assert.True(t, exists(&v1.ServiceAccount{}, "k8sgpt-other-ns", "other-ns"))
 }
 
 // ---------------------------------------------------------------------------
