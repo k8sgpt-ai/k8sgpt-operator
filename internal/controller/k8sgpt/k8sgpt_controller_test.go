@@ -24,6 +24,7 @@ import (
 	. "github.com/onsi/gomega"
 	v1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -88,6 +89,49 @@ var _ = Describe("K8sGPT controller", func() {
 
 					return nil
 				}).Should(BeNil())
+			})
+		})
+
+		Context("when only the status changes", func() {
+			k8sgpt := corev1alpha1.GetValidProjectResource("status-test", "default")
+			// No regular analysis comes in between.
+			k8sgpt.Spec.Analysis = &corev1alpha1.AnalysisConfig{Interval: "1h"}
+			nn := types.NamespacedName{Namespace: k8sgpt.Namespace, Name: k8sgpt.Name}
+			// Every reconcile creates a missing Deployment again.
+			deployed := func() bool {
+				return k8sClient.Get(ctx, nn, &v1.Deployment{}) == nil
+			}
+
+			It("Should not reconcile again", func() {
+				Expect(k8sClient.Create(ctx, &k8sgpt)).Should(Succeed())
+				Eventually(deployed).Should(BeTrue())
+				// The first reconcile changes the K8sGPT itself, so another one follows.
+				Eventually(func() bool {
+					_ = k8sClient.Delete(ctx, &v1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace}})
+					time.Sleep(POLLINTERVAL)
+					return deployed()
+				}).Should(BeFalse())
+
+				k := corev1alpha1.K8sGPT{}
+				Expect(k8sClient.Get(ctx, nn, &k)).Should(Succeed())
+				k.Status.LastAnalysisError = "rate limited, request 1"
+				Expect(k8sClient.Status().Update(ctx, &k)).Should(Succeed())
+				Consistently(deployed, 3*time.Second).Should(BeFalse())
+			})
+
+			It("Should reconcile after a change of the spec", func() {
+				k := corev1alpha1.K8sGPT{}
+				Expect(k8sClient.Get(ctx, nn, &k)).Should(Succeed())
+				k.Spec.NoCache = !k.Spec.NoCache
+				Expect(k8sClient.Update(ctx, &k)).Should(Succeed())
+				Eventually(deployed).Should(BeTrue())
+			})
+
+			It("Should still be cleaned up when it is deleted", func() {
+				Expect(k8sClient.Delete(ctx, &corev1alpha1.K8sGPT{ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace}})).Should(Succeed())
+				Eventually(func() bool {
+					return apierrors.IsNotFound(k8sClient.Get(ctx, nn, &corev1alpha1.K8sGPT{}))
+				}).Should(BeTrue())
 			})
 		})
 
