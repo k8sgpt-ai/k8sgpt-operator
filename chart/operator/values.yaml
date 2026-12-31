@@ -55,6 +55,10 @@ grafanaDashboard:
 controllerManager:
   # Additional annotations to add to the controller manager deployment
   annotations: {}
+  # Annotations for the controller manager ServiceAccount. Use this when the
+  # operator itself needs cloud workload identity credentials.
+  serviceAccount:
+    annotations: {}
   kubeRbacProxy:
     ## When enabled (default), deploys kube-rbac-proxy sidecar for HTTPS and RBAC-protected metrics.
     ## Set to false to expose metrics directly via HTTP without RBAC enforcement.
