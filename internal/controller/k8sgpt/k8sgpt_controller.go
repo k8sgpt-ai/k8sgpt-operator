@@ -30,10 +30,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kclient "github.com/k8sgpt-ai/k8sgpt-operator/pkg/client"
@@ -252,7 +254,9 @@ func (r *K8sGPTReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 	// Setup the controller
 	c := ctrl.NewControllerManagedBy(mgr).
-		For(&corev1alpha1.K8sGPT{}).
+		// A failed analysis is written to the status. That update must not start the
+		// next analysis, or the back-off has no effect.
+		For(&corev1alpha1.K8sGPT{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(
 			&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.findK8sGPTsForSecret),
