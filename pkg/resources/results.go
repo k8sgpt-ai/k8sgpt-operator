@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 
 	"github.com/k8sgpt-ai/k8sgpt-operator/api/v1alpha1"
@@ -66,6 +67,8 @@ func hashResultContent(spec v1alpha1.ResultSpec) string {
 	return fmt.Sprintf("%x", hash)
 }
 
+var invalidNameCharacters = regexp.MustCompile(`[^a-z0-9.-]+`)
+
 // resultName returns a stable Kubernetes object name for a Result. The kind
 // prefix is required because K8sGPT uses "<namespace>/<name>" as Result.Name
 // for every analyzer. Different kinds can therefore refer to the same object
@@ -77,7 +80,9 @@ func resultName(resultSpec v1alpha1.ResultSpec) string {
 	if resultSpec.Kind == "" {
 		return name
 	}
-	return fmt.Sprintf("%s-%s", strings.ToLower(resultSpec.Kind), name)
+	// The kind can be a path such as "Security/Pod", and the name of an RBAC
+	// object can contain colons. Neither is allowed in the name of a Result.
+	return invalidNameCharacters.ReplaceAllString(strings.ToLower(resultSpec.Kind+"-"+name), "-")
 }
 
 func MapResults(i integrations.Integrations, resultsSpec []v1alpha1.ResultSpec, config v1alpha1.K8sGPT) (map[string]v1alpha1.Result, error) {
