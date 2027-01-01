@@ -105,6 +105,9 @@ spec:
                     - google
                     - googlevertexai
                     - customrest
+                    - ollama
+                    - anthropic
+                    - noopai
                     type: string
                   baseUrl:
                     type: string

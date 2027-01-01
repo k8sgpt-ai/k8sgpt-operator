@@ -116,7 +116,7 @@ type AutoRemediation struct {
 type AISpec struct {
 	AutoRemediation AutoRemediation `json:"autoRemediation,omitempty"`
 	// +kubebuilder:default:=openai
-	// +kubebuilder:validation:Enum=ibmwatsonxai;openai;deepseek;localai;azureopenai;amazonbedrock;cohere;amazonsagemaker;google;googlevertexai;customrest
+	// +kubebuilder:validation:Enum=ibmwatsonxai;openai;deepseek;localai;azureopenai;amazonbedrock;cohere;amazonsagemaker;google;googlevertexai;customrest;ollama;anthropic;noopai
 	Backend string   `json:"backend"`
 	BackOff *BackOff `json:"backOff,omitempty"`
 	BaseUrl string   `json:"baseUrl,omitempty"`
