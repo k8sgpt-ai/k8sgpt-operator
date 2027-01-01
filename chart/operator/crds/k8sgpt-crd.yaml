@@ -79,6 +79,29 @@ spec:
                     - AZURE_AD
                     - CLOUDFLARE_AZURE
                     type: string
+                  azureWorkloadIdentity:
+                    description: |-
+                      AzureWorkloadIdentity configures passwordless Entra Workload Identity
+                      authentication for the azureopenai backend.
+                    properties:
+                      clientId:
+                        description: |-
+                          ClientID is the client ID of the user-assigned managed identity federated
+                          with the K8sGPT ServiceAccount. If omitted, the operator reads the
+                          azure.workload.identity/client-id ServiceAccount annotation.
+                        type: string
+                      enabled:
+                        description: |-
+                          Enabled turns on Azure Workload Identity. The block also enables the
+                          integration when clientId or tenantId is set; enabled is useful when the
+                          client ID is supplied only through spec.serviceAccountAnnotations.
+                        type: boolean
+                      tenantId:
+                        description: |-
+                          TenantID is the Microsoft Entra tenant ID. If omitted, the operator reads
+                          the azure.workload.identity/tenant-id ServiceAccount annotation.
+                        type: string
+                    type: object
                   backOff:
                     properties:
                       enabled:

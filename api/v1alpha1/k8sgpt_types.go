@@ -113,6 +113,25 @@ type AutoRemediation struct {
 	Resources []string `json:"resources"`
 }
 
+// AzureWorkloadIdentity configures Microsoft Entra Workload Identity for the
+// Azure OpenAI backend. The K8sGPT ServiceAccount is annotated so the Azure
+// Workload Identity webhook can project a federated token into the pod. The
+// deployment receives the standard AZURE_* environment variables used by the
+// Azure Identity SDKs.
+type AzureWorkloadIdentity struct {
+	// Enabled turns on Azure Workload Identity. An explicit false disables the
+	// integration even when clientId or tenantId is set. When unset, the block
+	// still enables the integration if clientId or tenantId is set.
+	Enabled *bool `json:"enabled,omitempty"`
+	// ClientID is the client ID of the user-assigned managed identity federated
+	// with the K8sGPT ServiceAccount. If omitted, the operator reads the
+	// azure.workload.identity/client-id ServiceAccount annotation.
+	ClientID string `json:"clientId,omitempty"`
+	// TenantID is the Microsoft Entra tenant ID. If omitted, the operator reads
+	// the azure.workload.identity/tenant-id ServiceAccount annotation.
+	TenantID string `json:"tenantId,omitempty"`
+}
+
 type AISpec struct {
 	AutoRemediation AutoRemediation `json:"autoRemediation,omitempty"`
 	// +kubebuilder:default:=openai
@@ -123,6 +142,9 @@ type AISpec struct {
 	Region  string   `json:"region,omitempty"`
 	// +kubebuilder:validation:Enum=AZURE;AZURE_AD;CLOUDFLARE_AZURE
 	AzureAPIType string `json:"azureAPIType,omitempty"`
+	// AzureWorkloadIdentity configures passwordless Entra Workload Identity
+	// authentication for the azureopenai backend.
+	AzureWorkloadIdentity *AzureWorkloadIdentity `json:"azureWorkloadIdentity,omitempty"`
 	// +kubebuilder:default:=gpt-4o-mini
 	Model   string     `json:"model,omitempty"`
 	Engine  string     `json:"engine,omitempty"`
