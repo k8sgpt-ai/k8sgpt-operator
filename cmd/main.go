@@ -24,8 +24,6 @@ import (
 
 	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/k8sgpt"
 	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/mutation"
-	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/shared"
-	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/types"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -39,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -96,12 +95,37 @@ func secretCacheOptions(namespaces []string) cache.Options {
 	}
 }
 
+// remediationExecutor returns a client that acts as the given ServiceAccount,
+// so that changes to user workloads are limited to what it is allowed to do.
+func remediationExecutor(mgr ctrl.Manager, serviceAccount string) (client.Client, error) {
+	if serviceAccount == "" {
+		return mgr.GetClient(), nil
+	}
+	user, err := serviceAccountUser(serviceAccount)
+	if err != nil {
+		return nil, err
+	}
+	setupLog.Info("changing auto-remediation targets with a separate identity", "user", user)
+	config := rest.CopyConfig(mgr.GetConfig())
+	config.Impersonate = rest.ImpersonationConfig{UserName: user}
+	return client.New(config, client.Options{Scheme: mgr.GetScheme(), Mapper: mgr.GetRESTMapper()})
+}
+
+func serviceAccountUser(serviceAccount string) (string, error) {
+	namespace, name, ok := strings.Cut(serviceAccount, "/")
+	if !ok || namespace == "" || name == "" || strings.Contains(name, "/") {
+		return "", fmt.Errorf("remediation-service-account must be namespace/name, got %q", serviceAccount)
+	}
+	return "system:serviceaccount:" + namespace + ":" + name, nil
+}
+
 func main() {
 	var metricsAddr string
 	var enableLeaderElection bool
 	var probeAddr string
 	var enableResultLogging bool
 	var secretCacheNamespaces string
+	var remediationIdentity string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableResultLogging, "enable-result-logging", false, "Whether to enable results logging")
@@ -113,6 +137,10 @@ func main() {
 			"Note: a K8sGPT resource in a namespace outside this list still reconciles "+
 			"(Secret reads go through the uncached API reader), but Secret rotations in it "+
 			"are not detected via watch.")
+	flag.StringVar(&remediationIdentity, "remediation-service-account", os.Getenv("OPERATOR_REMEDIATION_SERVICE_ACCOUNT"),
+		"ServiceAccount, as namespace/name, that the operator impersonates to change auto-remediation targets. "+
+			"Defaults to OPERATOR_REMEDIATION_SERVICE_ACCOUNT. "+
+			"When unset, the operator uses its own identity, which by default may only change Deployments.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
@@ -187,26 +215,16 @@ func main() {
 
 	metricsBuilder := metrics.InitializeMetrics()
 
-	// This channel allows us to indicate when K8sGPT deployment is ready for active comms
-	// This is a necessity for the mutation system to work
-	ready := make(chan types.InterControllerSignal, 10)
-
-	// Start a goroutine to listen for signals and set the shared ServerQueryClient
-	go func() {
-		for signal := range ready {
-			setupLog.Info("Received signal from K8sGPT controller, setting shared client")
-			if signal.K8sGPTClient != nil {
-				client := signal.K8sGPTClient.GetServerQueryServiceClient()
-				shared.SetServerQueryClient(&client)
-				shared.SetRemoteBackend(signal.Backend)
-				shared.SetK8sGPTConfig(signal.K8sGPT)
-				setupLog.Info("Shared ServerQueryClient set successfully", "backend", signal.Backend)
-			}
-		}
-	}()
+	executor, err := remediationExecutor(mgr, remediationIdentity)
+	if err != nil {
+		setupLog.Error(err, "unable to create the remediation client")
+		os.Exit(1)
+	}
 
 	if err = (&mutation.MutationReconciler{
 		Client:         mgr.GetClient(),
+		APIReader:      mgr.GetAPIReader(),
+		Executor:       executor,
 		Scheme:         mgr.GetScheme(),
 		MetricsBuilder: metricsBuilder,
 	}).SetupWithManager(mgr); err != nil {
@@ -218,7 +236,6 @@ func main() {
 		Client:              mgr.GetClient(),
 		APIReader:           mgr.GetAPIReader(),
 		Scheme:              mgr.GetScheme(),
-		Signal:              ready,
 		Integrations:        integration,
 		SinkClient:          sinkClient,
 		MetricsBuilder:      metricsBuilder,

@@ -97,3 +97,14 @@ func TestSecretCacheOptions(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceAccountUser(t *testing.T) {
+	if got, err := serviceAccountUser("ops/remediator"); err != nil || got != "system:serviceaccount:ops:remediator" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	for _, value := range []string{"remediator", "/remediator", "ops/", "a/b/c"} {
+		if _, err := serviceAccountUser(value); err == nil {
+			t.Errorf("%q must be rejected", value)
+		}
+	}
+}

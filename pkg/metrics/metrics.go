@@ -125,6 +125,11 @@ func InitializeMetrics() *MetricBuilder {
 		Help:   "The total number of mutations",
 		Labels: []string{"mutations", "k8sgpt"},
 		Type:   Gauge,
+	}).AddMetric(MetricConfig{
+		Name:   "k8sgpt_remediation_outcomes_total",
+		Help:   "The number of finished remediations by outcome: fixed, resolved, failed or declined",
+		Labels: []string{"outcome", "kind", "source"},
+		Type:   Counter,
 	})
 
 	builder.RegisterMetrics()

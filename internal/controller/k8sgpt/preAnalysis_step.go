@@ -19,15 +19,15 @@ import (
 	"strings"
 
 	corev1alpha1 "github.com/k8sgpt-ai/k8sgpt-operator/api/v1alpha1"
-	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/types"
+	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/shared"
 	Kclient "github.com/k8sgpt-ai/k8sgpt-operator/pkg/client"
 	"github.com/k8sgpt-ai/k8sgpt-operator/pkg/resources"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type PreAnalysisStep struct {
-	next   K8sGPT
-	Signal chan types.InterControllerSignal
+	next K8sGPT
 }
 
 func (step *PreAnalysisStep) execute(instance *K8sGPTInstance) (ctrl.Result, error) {
@@ -62,16 +62,13 @@ func (step *PreAnalysisStep) execute(instance *K8sGPTInstance) (ctrl.Result, err
 	}
 
 	instance.logger.Info("K8sGPT client: " + fmt.Sprintf("%v", instance.kclient))
-	instance.logger.Info("Sending signal to configure step")
 
 	if instance.K8sgptConfig.Spec.AI.AutoRemediation.Enabled {
-		step.Signal <- types.InterControllerSignal{
-			K8sGPTClient: instance.kclient,
-			Backend:      corev1alpha1.EffectiveBackend(instance.K8sgptConfig.Spec.AI.Backend),
-			K8sGPT:       instance.K8sgptConfig,
-		}
+		shared.SetQueryServer(client.ObjectKeyFromObject(instance.K8sgptConfig), shared.QueryServer{
+			Client:  instance.kclient.GetServerQueryServiceClient(),
+			Backend: corev1alpha1.EffectiveBackend(instance.K8sgptConfig.Spec.AI.Backend),
+		})
 	}
-	instance.logger.Info("Signal sent to configure step")
 
 	instance.logger.Info("Adding remote cache")
 	// This will need a refactor in future...

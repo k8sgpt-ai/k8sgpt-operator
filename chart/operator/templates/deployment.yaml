@@ -103,6 +103,11 @@ spec:
           value: {{ quote .Values.controllerManager.manager.sinkWebhookTimeout }}
         - name: K8SGPT_ENABLE_DYNAMIC_RBAC
           value: {{ quote .Values.dynamicRBAC.enabled }}
+      {{- if .Values.autoRemediation.remediator.create }}
+        # Not a flag, because earlier operator images exit on unknown flags.
+        - name: OPERATOR_REMEDIATION_SERVICE_ACCOUNT
+          value: {{ printf "%s/%s-remediator" .Release.Namespace (include "chart.fullname" .) | quote }}
+      {{- end }}
         image: {{ .Values.controllerManager.manager.image.repository }}:{{ .Values.controllerManager.manager.image.tag
           | default .Chart.AppVersion }}
         livenessProbe:

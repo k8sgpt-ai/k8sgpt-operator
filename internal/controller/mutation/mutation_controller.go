@@ -18,306 +18,520 @@ package mutation
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"time"
 
-	rpc "buf.build/gen/go/k8sgpt-ai/k8sgpt/grpc/go/schema/v1/schemav1grpc"
-	schemav1 "buf.build/gen/go/k8sgpt-ai/k8sgpt/protocolbuffers/go/schema/v1"
-	"github.com/go-logr/logr"
+	"github.com/google/go-containerregistry/pkg/authn"
 	corev1alpha1 "github.com/k8sgpt-ai/k8sgpt-operator/api/v1alpha1"
 	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/conversions"
+	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/remediation"
+	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/remediation/policy"
 	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/shared"
-	"github.com/k8sgpt-ai/k8sgpt-operator/internal/controller/util"
-	"github.com/k8sgpt-ai/k8sgpt-operator/internal/prompts"
 	metricspkg "github.com/k8sgpt-ai/k8sgpt-operator/pkg/metrics"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
-// MutationReconciler reconciles a Mutation object
+const (
+	legacyFinalizer = "mutation.finalizer.k8sgpt.ai"
+
+	nextPhaseDelay = time.Second      // continue with the next phase
+	verifyInterval = 10 * time.Second // while waiting for a rollout
+	waitInterval   = 30 * time.Second // while waiting for a person or a slot
+)
+
+var mutationControllerLog = ctrl.Log.WithName("mutation-controller")
+
+// MutationReconciler moves a Mutation through its phases:
+//
+//	NotStarted -> Proposed -> InProgress -> Completed -> Pending -> Successful
+//	                                                        |
+//	              NotStarted or Failed  <-  RollingBack  <--+
+//
+// A Mutation only names a target. Every decision is made from live cluster
+// state, and each write is preceded by a status update that records the intent,
+// so an interrupted reconcile continues instead of losing track of a change.
 type MutationReconciler struct {
 	client.Client
-	logger            logr.Logger
-	Scheme            *runtime.Scheme
-	ServerQueryClient *rpc.ServerQueryServiceClient
-	MetricsBuilder    *metricspkg.MetricBuilder
-	RemoteBackend     string
-	K8sGPT            *corev1alpha1.K8sGPT
+	Scheme         *runtime.Scheme
+	MetricsBuilder *metricspkg.MetricBuilder
+
+	// APIReader bypasses the cache. Decisions must not use stale objects.
+	APIReader client.Reader
+	// Executor writes to remediation targets. It should use an identity that is
+	// allowed to do nothing else. Defaults to Client.
+	Executor client.Writer
+	// NewRegistry overrides the registry client, for tests.
+	NewRegistry func(authn.Keychain) remediation.Registry
 }
 
-var (
-	mutationControllerLog = ctrl.Log.WithName("mutation-controller")
-)
-
-// +kubebuilder:rbac:groups=core.k8sgpt.ai,resources=mutations,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core.k8sgpt.ai,resources=mutations,verbs=create;update;patch;delete
 // +kubebuilder:rbac:groups=core.k8sgpt.ai,resources=mutations/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=core.k8sgpt.ai,resources=mutations/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
-// +kubebuilder:rbac:groups="*",resources="*",verbs="*"
-// +kubebuilder:rbac:groups="apiextensions.k8s.io",resources="*",verbs="*"
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the Mutation object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its ResultRef here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.19.4/pkg/reconcile
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
-// +kubebuilder:rbac:groups="*",resources="*",verbs="*"
-// +kubebuilder:rbac:groups="apiextensions.k8s.io",resources="*",verbs="*"
+// Reconcile advances one Mutation by at most one phase.
 func (r *MutationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-
-	// get the mutation resource
-	var mutation corev1alpha1.Mutation
-	if err := r.Get(ctx, req.NamespacedName, &mutation); err != nil {
-		mutationControllerLog.Error(err, "unable to fetch mutation")
+	m := &corev1alpha1.Mutation{}
+	if err := r.reader().Get(ctx, req.NamespacedName, m); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	mutationControllerLog.Info("Reconciling mutation", "mutation", mutation.Name)
-
-	// Get the shared backend.
-	backend := shared.GetRemoteBackend()
-
-	// check if the object is being deleted
-
-	// check if object has a finalizer
-	if mutation.ObjectMeta.Finalizers != nil && !mutation.ObjectMeta.DeletionTimestamp.IsZero() {
-		finalizer := mutation.ObjectMeta.GetFinalizers()
-		if util.IsStringInSlice("mutation.finalizer.k8sgpt.ai", finalizer) {
-			mutationControllerLog.Info("Mutation has finalizer, proceeding")
+	if !m.DeletionTimestamp.IsZero() {
+		// Deleting a Mutation cancels it. Never act on the target here.
+		if controllerutil.RemoveFinalizer(m, legacyFinalizer) {
+			return ctrl.Result{}, client.IgnoreNotFound(r.Update(ctx, m))
 		}
-		// After our inspection we must delete the object finaliser to release the hold
-		mutation.Finalizers = removeFinalizer(mutation.Finalizers, "mutation.finalizer.k8sgpt.ai")
-		// update object
-		if err := r.Client.Update(ctx, &mutation); err != nil {
-			mutationControllerLog.Error(err, "unable to update mutation")
-			return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, err
-		}
+		return ctrl.Result{}, nil
+	}
+	if finished(m) {
+		return ctrl.Result{}, nil
 	}
 
-	switch mutation.Status.Phase {
+	config, problem, err := r.owner(ctx, m)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if problem != "" {
+		return r.finish(ctx, m, corev1alpha1.AutoRemediationAborted, problem)
+	}
+	settings := config.Spec.AI.AutoRemediation
+	if !settings.Enabled {
+		return r.wait(ctx, m, "Paused: auto-remediation is disabled", waitInterval)
+	}
+
+	target, problem, err := r.target(ctx, m, config)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if problem != "" {
+		return r.finish(ctx, m, corev1alpha1.AutoRemediationAborted, problem)
+	}
+
+	switch m.Status.Phase {
 	case corev1alpha1.AutoRemediationPhaseNotStarted:
-		if r.ServerQueryClient == nil {
-			r.ServerQueryClient = shared.GetServerQueryClient()
-		}
-		if r.ServerQueryClient == nil {
-			mutationControllerLog.Info("K8sGPT client not ready, requeuing proposal")
-			return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, nil
-		}
-		// This phase means that there is an origin configuration, resource and result
-		// It needs an additional API call to determine targetConfiguration (mutation)
-		// The goal now is to set the target Configuration and move phases to InProgress
-		// Get the actual result from the reference
-		var result corev1alpha1.Result
-		err := r.Client.Get(ctx, client.ObjectKey{Name: mutation.Spec.ResultRef.Name,
-			Namespace: mutation.Spec.ResultRef.Namespace}, &result)
-		if err != nil {
-			mutationControllerLog.Error(err, "Unable to retrieve result from reference",
-				"Name", mutation.Spec.ResultRef.Name)
-			return ctrl.Result{Requeue: false}, err
-		}
-
-		queryResponse, err := (*r.ServerQueryClient).Query(context.Background(), &schemav1.QueryRequest{
-			Backend: backend,
-			Query: fmt.Sprintf(prompts.Mutation_prompt, result.Spec.Details,
-				mutation.Spec.OriginConfiguration),
-		})
-		if err != nil {
-			mutationControllerLog.Error(err, "unable to query K8sGPT")
-			return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, nil
-		}
-		if queryResponse.GetResponse() == "{null}" {
-			mutationControllerLog.Info("Unable to progress with this mutation, unknown solution", "name", mutation.Name)
-			mutation.Status.Message = "No known fix"
-
-			err := r.Client.Status().Update(ctx, &mutation)
-			if err != nil {
-				mutationControllerLog.Error(err, "unable to update mutation status")
-				return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, err
-			}
-			return ctrl.Result{RequeueAfter: util.ErrorRequeueTime * 10}, nil
-		}
-		proposal, err := imageSelectionProposal(mutation.Spec.OriginConfiguration, queryResponse.GetResponse())
-		if err != nil {
-			mutationControllerLog.Info("Rejecting invalid image selection proposal", "mutation", mutation.Name, "error", err.Error())
-			mutation.Status.Phase = corev1alpha1.AutoRemediationAborted
-			mutation.Status.Message = "Invalid image selection proposal: " + err.Error()
-			mutation.Status.PolicyDecision = "rejected"
-			if updateErr := r.Client.Update(ctx, &mutation); updateErr != nil {
-				return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, updateErr
-			}
-			return ctrl.Result{}, nil
-		}
-		// compute similarity score
-		score := util.SimilarityScore(mutation.Spec.OriginConfiguration, proposal)
-		mutationControllerLog.Info("Similarity score", "score", score)
-		mutationControllerLog.Info("Got mutation targetConfiguration for", "mutation", mutation.Name)
-		mutation.Spec.TargetConfiguration = proposal
-		mutation.Spec.SimilarityScore = fmt.Sprintf("%f", score)
-		mutation.Status.Phase = corev1alpha1.AutoRemediationPhaseInProgress
-		mutation.Status.Message = "In Progress"
-		if err := r.Client.Update(ctx, &mutation); err != nil {
-			mutationControllerLog.Error(err, "unable to update mutation")
-			return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, err
-		}
-		mutationControllerLog.Info("Updated mutation status to InProgress", "mutation", mutation.Name)
-		return ctrl.Result{RequeueAfter: util.NotStartedRequeueTime}, err
+		return r.propose(ctx, m, config, target)
+	case corev1alpha1.AutoRemediationPhaseProposed:
+		return r.authorize(ctx, m, settings, target)
 	case corev1alpha1.AutoRemediationPhaseInProgress:
-		// This means that the executor has applied the configuration, and we are
-		// in a period of waiting for result to expire, therefore showing success
-		// here we loop through mutations and apply them
-		// we will also check if the result has expired
+		return r.apply(ctx, m, settings, target)
+	case corev1alpha1.AutoRemediationPhaseCompleted, corev1alpha1.AutoRemediationPending:
+		return r.verify(ctx, m, settings, target)
+	case corev1alpha1.AutoRemediationPhaseRollingBack:
+		return r.rollBack(ctx, m, settings, target)
+	}
+	return r.finish(ctx, m, corev1alpha1.AutoRemediationAborted, fmt.Sprintf("Unknown phase %d", m.Status.Phase))
+}
 
-		if mutation.Spec.TargetConfiguration == "" {
-			mutationControllerLog.Info("Target configuration is not set, this shouldn't occur at this phase", "mutation", mutation.Name)
-			return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, nil
+func finished(m *corev1alpha1.Mutation) bool {
+	switch m.Status.Phase {
+	case corev1alpha1.AutoRemediationPhaseSuccessful, corev1alpha1.AutoRemediationAborted, corev1alpha1.AutoRemediationPhaseFailed:
+		return true
+	}
+	return false
+}
+
+// owner returns the K8sGPT resource that created m, or why m is not valid.
+func (r *MutationReconciler) owner(ctx context.Context, m *corev1alpha1.Mutation) (*corev1alpha1.K8sGPT, string, error) {
+	ref := metav1.GetControllerOf(m)
+	if ref == nil || ref.Kind != "K8sGPT" || !strings.HasPrefix(ref.APIVersion, corev1alpha1.GroupVersion.Group+"/") {
+		return nil, "Not created by a K8sGPT resource", nil
+	}
+	config := &corev1alpha1.K8sGPT{}
+	err := r.reader().Get(ctx, client.ObjectKey{Namespace: m.Namespace, Name: ref.Name}, config)
+	if apierrors.IsNotFound(err) || (err == nil && config.UID != ref.UID) {
+		return nil, "The K8sGPT resource that created this Mutation no longer exists", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if config.Spec.AI == nil {
+		return nil, "The K8sGPT resource has no AI configuration", nil
+	}
+	return config, "", nil
+}
+
+// target returns the live target of m, or why it may not be remediated.
+func (r *MutationReconciler) target(ctx context.Context, m *corev1alpha1.Mutation, config *corev1alpha1.K8sGPT) (*unstructured.Unstructured, string, error) {
+	gv, err := schema.ParseGroupVersion(m.Spec.ResourceGVK)
+	if err != nil {
+		return nil, "Invalid target group and version", nil
+	}
+	ref := m.Spec.ResourceRef
+	gvk := gv.WithKind(ref.Kind)
+	if _, ok := policy.PodSpecPath(gvk); !ok {
+		return nil, fmt.Sprintf("%s is not supported by auto-remediation", gvk.Kind), nil
+	}
+	if !conversions.AutoRemediationResourceEnabled(config, gvk) {
+		return nil, fmt.Sprintf("%s is not enabled in autoRemediation.resources", gvk.Kind), nil
+	}
+	if scope := config.Spec.TargetNamespace; scope != "" && ref.Namespace != scope {
+		return nil, "The target is outside of targetNamespace", nil
+	}
+	target := &unstructured.Unstructured{}
+	target.SetGroupVersionKind(gvk)
+	err = r.reader().Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, target)
+	if apierrors.IsNotFound(err) || (err == nil && (ref.UID == "" || target.GetUID() != ref.UID)) {
+		return nil, "The target no longer exists", nil
+	}
+	return target, "", err
+}
+
+func (r *MutationReconciler) propose(ctx context.Context, m *corev1alpha1.Mutation, config *corev1alpha1.K8sGPT, target *unstructured.Unstructured) (ctrl.Result, error) {
+	if next := m.Status.NextAttemptAt; next != nil && time.Until(next.Time) > 0 {
+		return ctrl.Result{RequeueAfter: time.Until(next.Time)}, nil
+	}
+	result := &corev1alpha1.Result{}
+	err := r.reader().Get(ctx, client.ObjectKey{Namespace: m.Spec.ResultRef.Namespace, Name: m.Spec.ResultRef.Name}, result)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	if err != nil || m.Spec.ResultRef.Namespace != config.Namespace || !metav1.IsControlledBy(result, config) {
+		// The next analysis refreshes the reference if the failure persists.
+		findings, err := remediation.Diagnose(ctx, r.reader(), target)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
-		// Similarity is recorded for backwards compatibility only. Authorization
-		// is determined by the semantic policy gate in ResourceToExecution.
-		// Convert the spec.targetConfiguration to an Object
-		// 1. Get the GVK from the Kind string
-		obj, err := util.FromConfig(util.FromObjectConfig{
-			Kind:      mutation.Spec.ResourceRef.Kind,
-			GvkStr:    mutation.Spec.ResourceGVK,
-			Config:    mutation.Spec.TargetConfiguration,
-			Name:      mutation.Spec.ResourceRef.Name,
-			Namespace: mutation.Spec.ResourceRef.Namespace,
+		if len(findings) == 0 {
+			return r.finish(ctx, m, corev1alpha1.AutoRemediationPhaseSuccessful, "Resolved without a change")
+		}
+		return r.wait(ctx, m, "Waiting for a current finding", waitInterval)
+	}
+
+	settings := config.Spec.AI.AutoRemediation
+	planner := remediation.Planner{Reader: r.reader()}
+	if lookup := settings.EffectiveRegistryLookup(); lookup != corev1alpha1.RegistryLookupDisabled {
+		var keychain authn.Keychain = authn.NewMultiKeychain()
+		if lookup == corev1alpha1.RegistryLookupPullSecrets {
+			if keychain, err = remediation.PullSecretKeychain(ctx, r.reader(), target); err != nil {
+				return r.retry(ctx, m, err)
+			}
+		}
+		if r.NewRegistry != nil {
+			planner.Registry = r.NewRegistry(keychain)
+		} else {
+			planner.Registry = remediation.NewRegistry(keychain)
+		}
+	}
+	if config.Spec.AI.Enabled {
+		server, _ := shared.GetQueryServer(client.ObjectKeyFromObject(config))
+		planner.Model = remediation.ServerModel{Client: server.Client, Backend: server.Backend}
+	}
+	plan, err := planner.Plan(ctx, remediation.Request{
+		Target:              target,
+		FindingText:         findingText(result, config.Spec.AI.Anonymize == nil || *config.Spec.AI.Anonymize),
+		AllowedRepositories: settings.AllowedRepositories,
+		ExcludedImages:      m.Status.FailedImages,
+	})
+	if err != nil {
+		return r.retry(ctx, m, err)
+	}
+
+	if plan.Outcome == remediation.OutcomeHealthy {
+		return r.finish(ctx, m, corev1alpha1.AutoRemediationPhaseSuccessful, "Resolved without a change")
+	}
+	s := &m.Status
+	if s.CurrentImage != plan.Finding.Image || s.Container != plan.Finding.Container {
+		// A different failure. Earlier attempts say nothing about it.
+		s.Attempts, s.FailedImages = 0, nil
+	}
+	s.Container, s.CurrentImage, s.FindingReason = plan.Finding.Container, plan.Finding.Image, plan.Finding.Reason
+	s.ProposedImage, s.ProposalSource = plan.Candidate.Image, plan.Candidate.Source
+	s.ChangedPaths, s.PatchHash, s.ManualOnly = plan.ChangedPaths, plan.Hash, plan.ManualOnly
+	s.NextAttemptAt, s.AppliedAt = nil, nil
+	if plan.Outcome == remediation.OutcomeDecline {
+		s.PolicyDecision = "rejected"
+		return r.finish(ctx, m, corev1alpha1.AutoRemediationAborted, "No change proposed: "+plan.Reason)
+	}
+	s.PolicyDecision = "approved"
+	return r.move(ctx, m, corev1alpha1.AutoRemediationPhaseProposed, "Proposed", nextPhaseDelay)
+}
+
+// authorize decides whether the proposal in m may be applied now.
+func (r *MutationReconciler) authorize(ctx context.Context, m *corev1alpha1.Mutation, settings corev1alpha1.AutoRemediation, target *unstructured.Unstructured) (ctrl.Result, error) {
+	// A proposal may wait for days. Check that it still matches the cluster.
+	findings, err := remediation.Diagnose(ctx, r.reader(), target)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if len(findings) == 0 {
+		return r.finish(ctx, m, corev1alpha1.AutoRemediationPhaseSuccessful, "Resolved without a change")
+	}
+	if len(findings) != 1 || findings[0].Container != m.Status.Container || findings[0].Image != m.Status.CurrentImage {
+		return r.move(ctx, m, corev1alpha1.AutoRemediationPhaseNotStarted, "The target changed; proposing again", nextPhaseDelay)
+	}
+	if reason := unauthorized(m, settings, target); reason != "" {
+		return r.wait(ctx, m, reason, waitInterval)
+	}
+	inFlight, err := r.inFlight(ctx, m)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if inFlight >= settings.EffectiveMaxInFlight() {
+		return r.wait(ctx, m, "Waiting for other remediations to finish", waitInterval)
+	}
+	m.Status.Attempts++
+	return r.move(ctx, m, corev1alpha1.AutoRemediationPhaseInProgress, "Applying", nextPhaseDelay)
+}
+
+// unauthorized returns why the proposal in m must not be applied, if at all.
+func unauthorized(m *corev1alpha1.Mutation, settings corev1alpha1.AutoRemediation, target *unstructured.Unstructured) string {
+	if reason := policy.ManualOnly(target); reason != "" {
+		return "Proposed for manual change: " + reason
+	}
+	hash := remediation.PatchHash(target, m.Status.Container, m.Status.CurrentImage, m.Status.ProposedImage)
+	switch settings.EffectiveMode() {
+	case corev1alpha1.AutoRemediationModeAuto:
+		return ""
+	case corev1alpha1.AutoRemediationModeApprove:
+		if m.Spec.ApprovedPatchHash == hash {
+			return ""
+		}
+		return "Waiting for approval of patch " + hash
+	}
+	return "Proposed; mode is Propose, so nothing is applied"
+}
+
+func (r *MutationReconciler) inFlight(ctx context.Context, self *corev1alpha1.Mutation) (int, error) {
+	list := &corev1alpha1.MutationList{}
+	if err := r.reader().List(ctx, list); err != nil {
+		return 0, err
+	}
+	count := 0
+	for i := range list.Items {
+		switch list.Items[i].Status.Phase {
+		case corev1alpha1.AutoRemediationPhaseInProgress, corev1alpha1.AutoRemediationPhaseCompleted,
+			corev1alpha1.AutoRemediationPending, corev1alpha1.AutoRemediationPhaseRollingBack:
+			// Ignore Mutations this controller did not write the status of.
+			if list.Items[i].UID != self.UID && list.Items[i].Status.PatchHash != "" {
+				count++
+			}
+		}
+	}
+	return count, nil
+}
+
+func (r *MutationReconciler) apply(ctx context.Context, m *corev1alpha1.Mutation, settings corev1alpha1.AutoRemediation, target *unstructured.Unstructured) (ctrl.Result, error) {
+	s := &m.Status
+	if s.ProposedImage == "" || s.CurrentImage == "" {
+		return r.finish(ctx, m, corev1alpha1.AutoRemediationAborted, "Created by an earlier version of the operator")
+	}
+	image, err := remediation.CurrentImage(target, s.Container)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if image != s.ProposedImage { // otherwise an earlier reconcile applied it already
+		if unauthorized(m, settings, target) != "" {
+			s.Attempts--
+			return r.move(ctx, m, corev1alpha1.AutoRemediationPhaseProposed, "Authorization changed before the change was applied", nextPhaseDelay)
+		}
+		err := remediation.Apply(ctx, r.executor(), target, remediation.Change{
+			UID: m.Spec.ResourceRef.UID, Container: s.Container, From: s.CurrentImage, To: s.ProposedImage,
+			AllowedRepositories: settings.AllowedRepositories,
+		})
+		var rejected *remediation.RejectedError
+		switch {
+		case errors.As(err, &rejected):
+			s.Attempts--
+			return r.move(ctx, m, corev1alpha1.AutoRemediationPhaseNotStarted, rejected.Error(), nextPhaseDelay)
+		case apierrors.IsInvalid(err) || apierrors.IsForbidden(err):
+			// A concurrent update fails the test operation, which also reports
+			// Invalid. That is no failed attempt; look at the new object instead.
+			latest := target.DeepCopy()
+			if getErr := r.reader().Get(ctx, client.ObjectKeyFromObject(target), latest); getErr != nil {
+				return ctrl.Result{}, client.IgnoreNotFound(getErr)
+			}
+			if latest.GetResourceVersion() != target.GetResourceVersion() {
+				return ctrl.Result{RequeueAfter: nextPhaseDelay}, nil
+			}
+			return r.attemptFailed(ctx, m, settings, "Not applied: "+err.Error())
+		case err != nil:
+			return r.retry(ctx, m, err)
+		}
+	}
+	now := metav1.Now()
+	s.AppliedAt = &now
+	return r.move(ctx, m, corev1alpha1.AutoRemediationPhaseCompleted, "Applied", nextPhaseDelay)
+}
+
+func (r *MutationReconciler) verify(ctx context.Context, m *corev1alpha1.Mutation, settings corev1alpha1.AutoRemediation, target *unstructured.Unstructured) (ctrl.Result, error) {
+	s := &m.Status
+	if s.ProposedImage == "" || s.AppliedAt == nil {
+		return r.finish(ctx, m, corev1alpha1.AutoRemediationAborted, "Created by an earlier version of the operator")
+	}
+	image, err := remediation.CurrentImage(target, s.Container)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if image != s.ProposedImage {
+		return r.finish(ctx, m, corev1alpha1.AutoRemediationAborted, "The image was changed by someone else during verification")
+	}
+	healthy, failed, err := remediation.Healthy(ctx, r.reader(), target, s.Container, image, *s.AppliedAt)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if healthy {
+		return r.finish(ctx, m, corev1alpha1.AutoRemediationPhaseSuccessful, "Successful")
+	}
+	// A CronJob proves itself at its next run, which can be far away.
+	expired := target.GetKind() != "CronJob" && time.Since(s.AppliedAt.Time) >= settings.EffectiveVerificationTimeout()
+	if failed || expired {
+		return r.move(ctx, m, corev1alpha1.AutoRemediationPhaseRollingBack, "Did not become healthy; rolling back", nextPhaseDelay)
+	}
+	return r.move(ctx, m, corev1alpha1.AutoRemediationPending, "Verifying the rollout", verifyInterval)
+}
+
+func (r *MutationReconciler) rollBack(ctx context.Context, m *corev1alpha1.Mutation, settings corev1alpha1.AutoRemediation, target *unstructured.Unstructured) (ctrl.Result, error) {
+	s := &m.Status
+	image, err := remediation.CurrentImage(target, s.Container)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	switch image {
+	case s.ProposedImage:
+		err := remediation.Apply(ctx, r.executor(), target, remediation.Change{
+			UID: m.Spec.ResourceRef.UID, Container: s.Container, From: s.ProposedImage, To: s.CurrentImage, Restore: true,
 		})
 		if err != nil {
-			mutationControllerLog.Error(err, "unable to convert targetConfiguration to object", "mutation", mutation.Name)
-			return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, err
+			return r.retry(ctx, m, err)
 		}
-		return conversions.ResourceToExecution(conversions.ObjectExecutionConfig{
-			Ctx:      ctx,
-			Rc:       r.Client,
-			Log:      mutationControllerLog,
-			Obj:      obj,
-			Mutation: mutation,
-		})
-	case corev1alpha1.AutoRemediationPhaseCompleted:
-		// this    is when the execute/apply is completed
-		mutationControllerLog.Info("Mutation has been completed", "mutation", mutation.Name)
-		// find the original result
-		return r.doesResultExist(ctx, mutation)
-	case corev1alpha1.AutoRemediationPhaseSuccessful:
-		// This phase occurs when the result has expired and no longer exists
-		mutationControllerLog.Info("Mutation has been successful", "mutation", mutation.Name)
-		return ctrl.Result{RequeueAfter: util.SuccessfulRequeueTime}, nil
-	case corev1alpha1.AutoRemediationPending:
-		// This phase will occur when a result does not expire after phase completed
-		mutationControllerLog.Info("Mutation is pending, result still exists", "mutation", mutation.Name)
-		return r.doesResultExist(ctx, mutation)
+	case s.CurrentImage: // already rolled back
+	default:
+		return r.finish(ctx, m, corev1alpha1.AutoRemediationAborted, "The image was changed by someone else before the rollback")
+	}
+	return r.attemptFailed(ctx, m, settings, fmt.Sprintf("Rolled back: %s did not become healthy", s.ProposedImage))
+}
+
+// attemptFailed schedules another attempt, or gives up after the last one.
+func (r *MutationReconciler) attemptFailed(ctx context.Context, m *corev1alpha1.Mutation, settings corev1alpha1.AutoRemediation, message string) (ctrl.Result, error) {
+	s := &m.Status
+	if s.AppliedAt != nil && !slices.Contains(s.FailedImages, s.ProposedImage) {
+		s.FailedImages = append(s.FailedImages, s.ProposedImage)
+	}
+	if s.Attempts >= settings.EffectiveMaxAttempts() {
+		return r.finish(ctx, m, corev1alpha1.AutoRemediationPhaseFailed, message)
+	}
+	cooldown := settings.EffectiveCooldown()
+	next := metav1.NewTime(time.Now().Add(cooldown))
+	s.NextAttemptAt = &next
+	return r.move(ctx, m, corev1alpha1.AutoRemediationPhaseNotStarted, message, cooldown)
+}
+
+func (r *MutationReconciler) move(ctx context.Context, m *corev1alpha1.Mutation, phase corev1alpha1.AutoRemediationPhase, message string, after time.Duration) (ctrl.Result, error) {
+	if m.Status.Phase == phase && m.Status.Message == message {
+		return ctrl.Result{RequeueAfter: after}, nil
+	}
+	m.Status.Phase, m.Status.Message = phase, message
+	if err := r.Status().Update(ctx, m); err != nil {
+		return ctrl.Result{}, fmt.Errorf("record phase %d: %w", phase, err)
+	}
+	mutationControllerLog.Info(message, "mutation", client.ObjectKeyFromObject(m), "phase", phase,
+		"target", m.Spec.ResourceRef.Kind+"/"+m.Spec.ResourceRef.Namespace+"/"+m.Spec.ResourceRef.Name,
+		"from", m.Status.CurrentImage, "to", m.Status.ProposedImage)
+	return ctrl.Result{RequeueAfter: after}, nil
+}
+
+// wait keeps the phase and explains what the Mutation is waiting for.
+func (r *MutationReconciler) wait(ctx context.Context, m *corev1alpha1.Mutation, message string, after time.Duration) (ctrl.Result, error) {
+	return r.move(ctx, m, m.Status.Phase, message, after)
+}
+
+func (r *MutationReconciler) finish(ctx context.Context, m *corev1alpha1.Mutation, phase corev1alpha1.AutoRemediationPhase, message string) (ctrl.Result, error) {
+	if _, err := r.move(ctx, m, phase, message, 0); err != nil {
+		return ctrl.Result{}, err
+	}
+	if r.MetricsBuilder != nil {
+		if outcomes := r.MetricsBuilder.GetCounterVec("k8sgpt_remediation_outcomes_total"); outcomes != nil {
+			outcomes.WithLabelValues(outcome(m), m.Spec.ResourceRef.Kind, m.Status.ProposalSource).Inc()
+		}
 	}
 	return ctrl.Result{}, nil
 }
 
-func removeFinalizer(finalizers []string, target string) []string {
-	filtered := make([]string, 0, len(finalizers))
-	for _, finalizer := range finalizers {
-		if finalizer != target {
-			filtered = append(filtered, finalizer)
-		}
+func outcome(m *corev1alpha1.Mutation) string {
+	switch {
+	case m.Status.Phase == corev1alpha1.AutoRemediationPhaseSuccessful && m.Status.AppliedAt != nil:
+		return "fixed"
+	case m.Status.Phase == corev1alpha1.AutoRemediationPhaseSuccessful:
+		return "resolved"
+	case m.Status.Phase == corev1alpha1.AutoRemediationPhaseFailed:
+		return "failed"
 	}
-	return filtered
+	return "declined"
+}
+
+// retry records a temporary error and returns it, for exponential back-off.
+func (r *MutationReconciler) retry(ctx context.Context, m *corev1alpha1.Mutation, cause error) (ctrl.Result, error) {
+	if _, err := r.wait(ctx, m, "Retrying: "+cause.Error(), 0); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, cause
+}
+
+// findingText returns the analyzer errors, with names masked when requested.
+func findingText(result *corev1alpha1.Result, anonymize bool) string {
+	var texts []string
+	for _, failure := range result.Spec.Error {
+		text := failure.Text
+		if anonymize {
+			for _, sensitive := range failure.Sensitive {
+				if sensitive.Unmasked != "" {
+					text = strings.ReplaceAll(text, sensitive.Unmasked, sensitive.Masked)
+				}
+			}
+		}
+		texts = append(texts, text)
+	}
+	return strings.Join(texts, "\n")
+}
+
+func (r *MutationReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func (r *MutationReconciler) executor() client.Writer {
+	if r.Executor != nil {
+		return r.Executor
+	}
+	return r.Client
+}
+
+// restarted passes updates that start a finished Mutation again. Other status
+// updates must not trigger a reconcile, or back-off has no effect.
+var restarted = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		before, ok1 := e.ObjectOld.(*corev1alpha1.Mutation)
+		after, ok2 := e.ObjectNew.(*corev1alpha1.Mutation)
+		return ok1 && ok2 && finished(before) && !finished(after)
+	},
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *MutationReconciler) SetupWithManager(mgr ctrl.Manager) error {
-
-	// Mutation count will be set in the k8sgpt_controller, but this controller owns the metric
-	mutationCount := r.MetricsBuilder.GetGaugeVec("k8sgpt_mutations_count")
-
-	// Register the metrics
 	metrics.Registry.MustRegister(
-		mutationCount,
+		// Set by the K8sGPT controller, but owned by this one.
+		r.MetricsBuilder.GetGaugeVec("k8sgpt_mutations_count"),
+		r.MetricsBuilder.GetCounterVec("k8sgpt_remediation_outcomes_total"),
 	)
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&corev1alpha1.Mutation{}).
+		For(&corev1alpha1.Mutation{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, restarted))).
 		Named("mutation").
 		Complete(r)
-}
-func (r *MutationReconciler) doesResultExist(ctx context.Context, mutation corev1alpha1.Mutation) (ctrl.Result, error) {
-	ready, err := r.targetReady(ctx, mutation)
-	if err != nil {
-		return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, err
-	}
-	if !ready {
-		mutation.Status.Phase = corev1alpha1.AutoRemediationPending
-		mutation.Status.Message = "Waiting for target rollout"
-		if err := r.Client.Update(ctx, &mutation); err != nil {
-			return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, err
-		}
-		return ctrl.Result{RequeueAfter: util.PendingRequeueTime}, nil
-	}
-	var result corev1alpha1.Result
-	if err := r.Get(ctx, client.ObjectKey{
-		Name: mutation.Spec.ResultRef.Name, Namespace: mutation.Spec.ResultRef.Namespace}, &result); err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, err
-		}
-		mutation.Status.Phase = corev1alpha1.AutoRemediationPhaseSuccessful
-		mutation.Status.Message = "Successful"
-		// update status
-		if err := r.Client.Update(ctx, &mutation); err != nil {
-			mutationControllerLog.Error(err, "unable to update mutation status")
-			return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, err
-		}
-	} else {
-		mutation.Status.Phase = corev1alpha1.AutoRemediationPending
-		mutation.Status.Message = "Pending"
-		if err := r.Client.Update(ctx, &mutation); err != nil {
-			mutationControllerLog.Error(err, "unable to update mutation status")
-			return ctrl.Result{RequeueAfter: util.ErrorRequeueTime}, err
-		}
-		return ctrl.Result{RequeueAfter: util.PendingRequeueTime}, nil
-	}
-	return ctrl.Result{RequeueAfter: util.CompletedRequeueTime}, nil
-}
-
-// targetReady checks post-mutation health where Kubernetes exposes a
-// meaningful rollout condition. Other registered policies may add their own
-// verification rules; unknown resource types remain dependent on re-analysis.
-func (r *MutationReconciler) targetReady(ctx context.Context, mutation corev1alpha1.Mutation) (bool, error) {
-	gv, err := schema.ParseGroupVersion(mutation.Spec.ResourceGVK)
-	if err != nil {
-		return false, fmt.Errorf("parse target GVK: %w", err)
-	}
-	gvk := gv.WithKind(mutation.Spec.ResourceRef.Kind)
-	if gvk.Group != "apps" || gvk.Version != "v1" || gvk.Kind != "Deployment" {
-		return true, nil
-	}
-	target := &unstructured.Unstructured{}
-	target.SetGroupVersionKind(gvk)
-	if err := r.Get(ctx, client.ObjectKey{Namespace: mutation.Spec.ResourceRef.Namespace, Name: mutation.Spec.ResourceRef.Name}, target); err != nil {
-		return false, err
-	}
-	if expectedUID := mutation.Spec.ResourceRef.UID; expectedUID != "" && target.GetUID() != expectedUID {
-		return false, fmt.Errorf("target Deployment UID changed since proposal")
-	}
-	expectedReplicas, found, err := unstructured.NestedInt64(target.Object, "spec", "replicas")
-	if err != nil {
-		return false, err
-	}
-	if !found {
-		expectedReplicas = 1
-	}
-	observedGeneration, _, err := unstructured.NestedInt64(target.Object, "status", "observedGeneration")
-	if err != nil {
-		return false, err
-	}
-	availableReplicas, _, err := unstructured.NestedInt64(target.Object, "status", "availableReplicas")
-	if err != nil {
-		return false, err
-	}
-	return observedGeneration >= target.GetGeneration() && availableReplicas >= expectedReplicas, nil
 }

@@ -24,6 +24,19 @@ dynamicRBAC:
 secretCache:
   namespaces: []
 
+autoRemediation:
+  ## ServiceAccount the operator impersonates to change auto-remediation
+  ## targets. It may only get and patch the supported workload kinds. When
+  ## false, the operator uses its own ServiceAccount, which can only change
+  ## Deployments.
+  remediator:
+    create: true
+  ## ValidatingAdmissionPolicy that lets only the operator create Mutations or
+  ## change their target. Everybody else with update access can only approve.
+  ## Needs Kubernetes 1.30; skipped on older clusters.
+  admissionPolicy:
+    enabled: true
+
 ## Annotations for the static k8sgpt ServiceAccount created when
 ## dynamicRBAC.enabled is false. Use this for cloud workload identity (for
 ## example azure.workload.identity/client-id) when the operator does not manage

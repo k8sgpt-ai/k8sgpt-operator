@@ -70,8 +70,8 @@ test: manifests generate fmt vet envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test ./... -coverprofile cover.out
 
 .PHONY: e2e-remediation
-e2e-remediation: manifests generate fmt vet ## Run the real Kind auto-remediation system test (requires Docker and Kind).
-	go test -tags=e2e ./test/e2e -run TestBrokenDeploymentIsRemediatedOnKind -v
+e2e-remediation: manifests generate fmt vet ## Run the Kind auto-remediation system test (requires Docker, Kind, Helm and kubectl).
+	go test -tags=e2e ./test/e2e -timeout 20m -v
 
 ##@ Build
 

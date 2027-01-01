@@ -1,0 +1,14 @@
+# Somebody who may edit Mutations, to test what the admission policy leaves.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: mutation-editor}
+rules:
+- apiGroups: [core.k8sgpt.ai]
+  resources: [mutations, mutations/status]
+  verbs: ["*"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: mutation-editor}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: mutation-editor}
+subjects: [{apiGroup: rbac.authorization.k8s.io, kind: User, name: reviewer}]

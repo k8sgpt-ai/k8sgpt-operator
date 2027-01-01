@@ -50,7 +50,7 @@ spec:
   ai:
     autoRemediation:
       enabled: true
-      similarityRequirement: "90"
+      mode: Auto # this cluster is only for the demo
       resources:
         - Pod
         - Deployment
@@ -87,7 +87,7 @@ spec:
     spec:
       containers:
         - name: missing-image-container
-          image: nginxxx
+          image: nginx:1.27-alpin
 EOF
 )
 

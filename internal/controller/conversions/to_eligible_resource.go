@@ -13,9 +13,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	apitypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/reference"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/yaml"
 )
 
 // AutoRemediationResourceEnabled reports whether selector permits gvk. A bare
@@ -36,12 +36,6 @@ func AutoRemediationResourceEnabled(config *corev1alpha1.K8sGPT, gvk schema.Grou
 		}
 	}
 	return false
-}
-
-// autoRemediationResourceEnabled is retained for packages which used the old
-// unexported helper. New callers should use AutoRemediationResourceEnabled.
-func autoRemediationResourceEnabled(config *corev1alpha1.K8sGPT, kind string) bool {
-	return AutoRemediationResourceEnabled(config, schema.GroupVersionKind{Kind: kind})
 }
 
 // resultTarget returns the analyzer-supplied exact target. For legacy Results,
@@ -131,114 +125,80 @@ func fullyQualifiedSelector(selector string) (schema.GroupVersionKind, bool) {
 	return gv.WithKind(kind), true
 }
 
-func eligibleResource(ctx context.Context, rc client.Client, resultRef *corev1.ObjectReference, gvk schema.GroupVersionKind, namespace, name string) (types.EligibleResource, error) {
-	object := &unstructured.Unstructured{}
-	object.SetGroupVersionKind(gvk)
-	if err := rc.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, object); err != nil {
-		return types.EligibleResource{}, err
-	}
-	// Managed fields are controller bookkeeping, not part of an LLM proposal.
-	unstructured.RemoveNestedField(object.Object, "metadata", "managedFields")
-	origin, err := yaml.Marshal(object.Object)
-	if err != nil {
-		return types.EligibleResource{}, err
-	}
-	return types.EligibleResource{
-		ResultRef: *resultRef,
-		ObjectRef: corev1.ObjectReference{
-			APIVersion:      gvk.GroupVersion().String(),
-			Kind:            gvk.Kind,
-			Namespace:       object.GetNamespace(),
-			Name:            object.GetName(),
-			UID:             object.GetUID(),
-			ResourceVersion: object.GetResourceVersion(),
-		},
-		GVK:                 gvk.GroupVersion().String(),
-		OriginConfiguration: string(origin),
-	}, nil
-}
-
-// resolveOwningWorkload follows controller ownership from a Pod finding to the
-// nearest explicitly-enabled workload. Pods created by a Deployment are owned
-// by a ReplicaSet, so the walk deliberately continues until it finds an opted
-// in ancestor. This preserves the analyzer finding while changing the desired
-// state rather than trying to mutate an immutable, controller-owned Pod.
-func resolveOwningWorkload(ctx context.Context, rc client.Client, config *corev1alpha1.K8sGPT, gvk schema.GroupVersionKind, namespace, name string) (schema.GroupVersionKind, string, string, error) {
-	if gvk != corev1.SchemeGroupVersion.WithKind("Pod") {
-		return gvk, namespace, name, nil
-	}
-	currentGVK, currentNamespace, currentName := gvk, namespace, name
+// resolveRootController follows controller ownership from a finding to the
+// object that defines the desired state. Changing anything below it would be
+// reverted, so an intermediate ReplicaSet or Job is never a target.
+func resolveRootController(ctx context.Context, rc client.Reader, gvk schema.GroupVersionKind, namespace, name string) (*unstructured.Unstructured, error) {
 	for range 8 { // protects against malformed ownership cycles
 		current := &unstructured.Unstructured{}
-		current.SetGroupVersionKind(currentGVK)
-		if err := rc.Get(ctx, client.ObjectKey{Namespace: currentNamespace, Name: currentName}, current); err != nil {
-			return schema.GroupVersionKind{}, "", "", err
+		current.SetGroupVersionKind(gvk)
+		if err := rc.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, current); err != nil {
+			return nil, err
 		}
-		owner := controllerOwner(current.GetOwnerReferences())
+		owner := metav1.GetControllerOf(current)
 		if owner == nil {
-			return gvk, namespace, name, nil
+			return current, nil
 		}
 		ownerGV, err := schema.ParseGroupVersion(owner.APIVersion)
 		if err != nil {
-			return schema.GroupVersionKind{}, "", "", fmt.Errorf("invalid controller owner apiVersion %q: %w", owner.APIVersion, err)
+			return nil, fmt.Errorf("invalid controller owner apiVersion %q: %w", owner.APIVersion, err)
 		}
-		currentGVK, currentName = ownerGV.WithKind(owner.Kind), owner.Name
-		if AutoRemediationResourceEnabled(config, currentGVK) {
-			return currentGVK, currentNamespace, currentName, nil
-		}
+		gvk, name = ownerGV.WithKind(owner.Kind), owner.Name
 	}
-	return schema.GroupVersionKind{}, "", "", fmt.Errorf("controller ownership depth exceeded while resolving Pod %s/%s", namespace, name)
+	return nil, fmt.Errorf("controller ownership depth exceeded")
 }
 
-func controllerOwner(owners []metav1.OwnerReference) *metav1.OwnerReference {
-	for i := range owners {
-		if owners[i].Controller != nil && *owners[i].Controller {
-			return &owners[i]
-		}
-	}
-	return nil
-}
-
-// ResultsToEligibleResources converts only explicitly-enabled, exactly
-// identified analyzer targets. It works for namespaced and cluster-scoped API
-// resources because namespace is taken from targetRef rather than inferred.
-func ResultsToEligibleResources(config *corev1alpha1.K8sGPT, rc client.Client, scheme *runtime.Scheme, logger logr.Logger, items *corev1alpha1.ResultList) []types.EligibleResource {
+// ResultsToEligibleResources maps findings to the enabled objects that define
+// their desired state. Each object is returned once, however many of its pods
+// have findings.
+func ResultsToEligibleResources(ctx context.Context, config *corev1alpha1.K8sGPT, rc client.Reader, scheme *runtime.Scheme, logger logr.Logger, items *corev1alpha1.ResultList) []types.EligibleResource {
 	eligible := []types.EligibleResource{}
+	seen := map[apitypes.UID]bool{}
 	for i := range items.Items {
 		item := &items.Items[i]
 		gvk, namespace, name, err := resultTarget(config, item)
 		if err != nil {
-			logger.Error(err, "unable to determine exact remediation target", "ResultRef", item.Name)
+			logger.V(1).Info("Finding has no exact remediation target", "ResultRef", item.Name, "reason", err.Error())
 			continue
 		}
-		originalGVK := gvk
-		gvk, namespace, name, err = resolveOwningWorkload(context.Background(), rc, config, gvk, namespace, name)
+		target, err := resolveRootController(ctx, rc, gvk, namespace, name)
 		if err != nil {
-			logger.Error(err, "unable to resolve owning remediation workload", "ResultRef", item.Name)
+			logger.Error(err, "unable to load remediation target", "ResultRef", item.Name, "GVK", gvk.String())
 			continue
 		}
-		if !AutoRemediationResourceEnabled(config, gvk) {
-			logger.Info("Resource not enabled for auto-remediation", "ResultRef", item.Name, "GVK", gvk.String())
+		if !AutoRemediationResourceEnabled(config, target.GroupVersionKind()) {
+			logger.V(1).Info("Resource not enabled for auto-remediation", "ResultRef", item.Name, "GVK", target.GroupVersionKind().String())
 			continue
+		}
+		// The analyzer may have seen an object that was recreated since.
+		if ref := item.Spec.TargetRef; ref != nil && ref.UID != "" && target.GetName() == ref.Name && target.GetKind() == ref.Kind && ref.UID != target.GetUID() {
+			logger.Info("targetRef does not match live object", "ResultRef", item.Name)
+			continue
+		}
+		if uid := target.GetUID(); uid != "" {
+			if seen[uid] {
+				continue
+			}
+			seen[uid] = true
 		}
 		resultRef, err := reference.GetReference(scheme, item)
 		if err != nil {
 			logger.Error(err, "unable to create Result reference", "Name", item.Name)
 			continue
 		}
-		resource, err := eligibleResource(context.Background(), rc, resultRef, gvk, namespace, name)
-		if err != nil {
-			logger.Error(err, "unable to load remediation target", "ResultRef", item.Name, "GVK", gvk.String())
-			continue
-		}
-		// An exact reference must still agree with the fetched object. UID and
-		// resourceVersion are optional while producers migrate, but when supplied
-		// they protect against recreated/stale objects.
-		if target := item.Spec.TargetRef; target != nil && originalGVK == gvk && ((target.UID != "" && target.UID != resource.ObjectRef.UID) || (target.ResourceVersion != "" && target.ResourceVersion != resource.ObjectRef.ResourceVersion)) {
-			logger.Info("targetRef does not match live object", "ResultRef", item.Name, "GVK", gvk.String())
-			continue
-		}
-		eligible = append(eligible, resource)
+		groupVersion := target.GetAPIVersion()
+		eligible = append(eligible, types.EligibleResource{
+			ResultRef: *resultRef,
+			ObjectRef: corev1.ObjectReference{
+				APIVersion: groupVersion,
+				Kind:       target.GetKind(),
+				Namespace:  target.GetNamespace(),
+				Name:       target.GetName(),
+				UID:        target.GetUID(),
+			},
+			GVK:    groupVersion,
+			Object: target,
+		})
 	}
 	return eligible
 }

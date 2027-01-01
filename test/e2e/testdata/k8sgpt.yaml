@@ -1,0 +1,20 @@
+apiVersion: core.k8sgpt.ai/v1alpha1
+kind: K8sGPT
+metadata: {name: k8sgpt}
+spec:
+  repository: ghcr.io/k8sgpt-ai/k8sgpt
+  version: v0.4.33
+  noCache: true
+  targetNamespace: shop
+  analysis: {interval: 10s}
+  ai:
+    enabled: true
+    backend: localai
+    model: stub
+    baseUrl: http://llm.k8sgpt.svc:8080/v1
+    autoRemediation:
+      enabled: true
+      mode: Approve
+      maxAttempts: 1
+      verificationTimeout: 45s
+      resources: [Pod, Deployment]
