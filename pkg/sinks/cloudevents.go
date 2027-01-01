@@ -64,7 +64,7 @@ func (s *CloudEventsSink) Configure(config v1alpha1.K8sGPT, c Client, sinkSecret
 }
 
 func (s *CloudEventsSink) Emit(results v1alpha1.ResultSpec) error {
-	event := buildCloudEventsStructuredContent(results.Kind, results.Name, results.Details, s.K8sGPT)
+	event := buildCloudEventsStructuredContent(results.Kind, results.Name, reportText(results), s.K8sGPT)
 	payload, err := json.Marshal(event)
 	if err != nil {
 		return err

@@ -73,17 +73,8 @@ func (s *MattermostSink) Configure(config v1alpha1.K8sGPT, c Client, sinkSecretV
 }
 
 func (s *MattermostSink) Emit(results v1alpha1.ResultSpec) error {
-	details := ""
-	// If AI is set to False, Details will not have a value, so if it is empty, use the Error text.
-	if results.Details == "" && len(results.Error) > 0 {
-		for i, v := range results.Error {
-			details += fmt.Sprintf("%d. %s\n", i+1, v.Text)
-		}
-	} else {
-		details = results.Details
-	}
 	message := buildMattermostMessage(
-		results.Kind, results.Name, details, s.K8sGPT,
+		results.Kind, results.Name, reportText(results), s.K8sGPT,
 		s.Channel, s.UserName, s.IconURL,
 	)
 	payload, err := json.Marshal(message)

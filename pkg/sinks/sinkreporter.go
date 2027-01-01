@@ -1,7 +1,9 @@
 package sinks
 
 import (
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/k8sgpt-ai/k8sgpt-operator/api/v1alpha1"
@@ -24,6 +26,19 @@ func NewSink(sinkType string) ISink {
 	default:
 		return &SlackSink{}
 	}
+}
+
+// reportText returns the text to report for a Result: the details from the AI
+// backend or, when there are none because AI is disabled, the error texts.
+func reportText(results v1alpha1.ResultSpec) string {
+	if results.Details != "" {
+		return results.Details
+	}
+	var text strings.Builder
+	for i, v := range results.Error {
+		fmt.Fprintf(&text, "%d. %s\n", i+1, v.Text)
+	}
+	return text.String()
 }
 
 type Client struct {
