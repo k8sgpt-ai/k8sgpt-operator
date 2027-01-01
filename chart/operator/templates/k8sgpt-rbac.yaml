@@ -15,7 +15,7 @@ metadata:
     app.kubernetes.io/created-by: k8sgpt-operator
     app.kubernetes.io/part-of: k8sgpt-operator
   {{- include "chart.labels" . | nindent 4 }}
-  {{- with .Values.k8sgpt.serviceAccountAnnotations }}
+  {{- with (.Values.k8sgpt).serviceAccountAnnotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}

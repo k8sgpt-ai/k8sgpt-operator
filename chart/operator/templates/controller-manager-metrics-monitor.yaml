@@ -20,7 +20,7 @@ spec:
     - {{ include "k8sgpt-operator.namespace" . }}
   {{- end }}
   endpoints:
-  {{- if .Values.controllerManager.kubeRbacProxy.enabled }}
+  {{- if dig "enabled" true .Values.controllerManager.kubeRbacProxy }}
   - bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
     path: /metrics
     port: https
